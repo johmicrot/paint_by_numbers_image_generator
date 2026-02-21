@@ -115,4 +115,4 @@ def create_color_palette(centers, color_percentages, debug_folder, param_str):
             draw.text((text_x, text_y), percentage_text, fill='black', font=font)
 
     palette_image.save(palette_image_path)
-    print(f'Color palette with percentage bars saved as {palette_image_path} and color information saved to {csv_file_path}')
+    print(f'\tColor palette with percentage bars saved as {palette_image_path} and color information saved to {csv_file_path}')
