@@ -7,7 +7,7 @@ Converts a photo into a numbered, segmented paint-by-numbers image ready for pri
 ## Quick start
 
 ```bash
-pip install numpy scikit-image scikit-learn scipy pillow imageio opencv-python
+pip install numpy scikit-image scikit-learn scipy pillow imageio opencv-python streamlit pandas
 python main.py --input images/my_photo.jpg --save True
 ```
 
@@ -26,7 +26,7 @@ python main.py --input images/my_photo.jpg --save True
 | `palette.py` | Generates a colour-palette PNG + CSV. |
 | `divider.py` | Splits the final image into A4-sized printable pages. |
 | `square_drawer.py` | Overlays a 1 cm grid for a 70 × 100 cm canvas. |
-| `generate_report.py` | Builds an HTML gallery of grid-search results. |
+| `explore_gridsearch.py` | Streamlit app for browsing and filtering grid-search results. |
 
 ---
 
@@ -49,7 +49,17 @@ All list parameters accept one or more space-separated values; every combination
 | `--min_thickness` | `3` | Minimum segment width in pixels. Thinner sections are absorbed by neighbours. |
 | `--border` | `50,50,50` | RGB colour of the boundary lines drawn between segments. |
 | `--label_scale_factor` | `2` | Upscale factor when rendering the numbered label image. |
-| `--save` | `False` | When `True`, saves all intermediate files (simplified image, `.npy` arrays, palette, labeled output). When `False`, only the KMeans preview PNG is written—much faster for grid search. |
+| `--save` | `False` | When `True`, saves all intermediate files (simplified image, `.npy` arrays, palette, labeled output). When `False`, only the KMeans preview PNG is written — much faster for grid search. |
+
+### `explore_gridsearch.py`
+
+Interactive Streamlit app for browsing grid-search results. Displays images in a 3-column grid with sidebar sliders to filter by any parameter.
+
+```bash
+streamlit run explore_gridsearch.py
+```
+
+Then open `http://localhost:8501` in your browser. Use the sidebar to set the results directory and filter by zoom, scale, sigma, threshold, min size, and colour count.
 
 ### `divider.py` (standalone)
 
@@ -69,21 +79,12 @@ python divider.py -i result.png -o output/pbn_print.png \
 | `--overlap_mm` | `5` | Overlap between pages in mm (helps alignment when assembling prints). |
 | `--border_px` | `50` | White padding (px) added around the image before splitting. |
 
-### `generate_report.py`
-
-Produces an HTML gallery for browsing grid-search results.
-
-```bash
-python generate_report.py
-# Opens results-try4/view_results.html in any browser
-```
-
 ---
 
 ## Typical workflow
 
 1. **Grid search** — Run `main.py` with multiple parameter values to find the best look.
-2. **Browse results** — Run `generate_report.py` → open `view_results.html`.
+2. **Browse results** — Run `streamlit run explore_gridsearch.py` and filter interactively.
 3. **Full save** — Re-run `main.py` with `--save True` for your chosen parameters.
 4. **Print prep** — Run `divider.py` to split into A4 pages.
 5. *(Optional)* `square_drawer.py` — Preview a 1 cm grid overlay for the 70 × 100 cm canvas.
