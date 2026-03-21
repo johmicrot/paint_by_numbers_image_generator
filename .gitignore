@@ -1,7 +1,37 @@
-*.jpg
-**/*.png
+# Python
 __pycache__/
-*.sh
-*.csv
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
 .idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project outputs
+results*/
+images/
 debug_images/
+*.npy
+*.csv
+*.sh
+
+# Image outputs (keep source images tracked explicitly if needed)
+*.jpg
+*.jpeg
+*.png
+!tools/*.png

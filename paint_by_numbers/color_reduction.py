@@ -1,28 +1,24 @@
-"""
-color_reduction.py — KMeans-based colour palette reduction.
+"""KMeans-based colour palette reduction.
 
 Reduces an RGB image to *color_count* representative colours using
-MiniBatchKMeans in LAB colour space.  Light skin tones are over-sampled
+MiniBatchKMeans in LAB colour space. Light skin tones are over-sampled
 during training so they receive dedicated cluster centres.
 """
+
+import logging
 
 import numpy as np
 from sklearn.cluster import MiniBatchKMeans, kmeans_plusplus
 from skimage import color
 
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Skin-tone helpers
 # ---------------------------------------------------------------------------
 
 def _get_light_skin_mask(image: np.ndarray) -> np.ndarray:
-    """
-    Boolean mask of pixels that look like light/fair skin tones.
-
-    Hue  : 0–0.12   (red → orange-yellow)
-    Sat  : 0.08–0.45 (low saturation → lighter skin)
-    Value: >= 0.4    (reasonable brightness)
-    """
+    """Boolean mask of pixels that look like light/fair skin tones."""
     hsv = color.rgb2hsv(image)
     return (
         (hsv[..., 0] <= 0.12) &
@@ -44,10 +40,9 @@ _SKIN_ANCHORS_LAB = np.array([
 # ---------------------------------------------------------------------------
 
 def reduce_colors_kmeans(image: np.ndarray, color_count: int):
-    """
-    Quantise *image* to *color_count* colours using MiniBatchKMeans in LAB space.
+    """Quantise *image* to *color_count* colours using MiniBatchKMeans in LAB space.
 
-    Skin tones are oversampled 6× in the training data and seeded via
+    Skin tones are oversampled 6x in the training data and seeded via
     fixed LAB anchor centres so that light skin always gets dedicated clusters.
 
     Parameters
@@ -57,14 +52,14 @@ def reduce_colors_kmeans(image: np.ndarray, color_count: int):
 
     Returns
     -------
-    kmeans_image  : (H, W, 3) uint8 — image recoloured with cluster centres
-    centers_rgb   : (color_count, 3) uint8 — palette colours
-    kmeans_labels : (H * W,) int64 — per-pixel cluster index
+    kmeans_image  : (H, W, 3) uint8 -- image recoloured with cluster centres
+    centers_rgb   : (color_count, 3) uint8 -- palette colours
+    kmeans_labels : (H * W,) int64 -- per-pixel cluster index
     """
     lab_image = color.rgb2lab(image)
     all_pixels = lab_image.reshape(-1, 3)
 
-    # --- Training set: random subsample + oversampled skin pixels ---
+    # Training set: random subsample + oversampled skin pixels
     max_samples = 150_000
     n = all_pixels.shape[0]
     rng_idx = np.random.choice(n, min(max_samples, n), replace=False)
@@ -74,10 +69,9 @@ def reduce_colors_kmeans(image: np.ndarray, color_count: int):
     if skin_pixels.shape[0] > 0:
         cap = min(20_000, skin_pixels.shape[0])
         skin_sample = skin_pixels[np.random.choice(skin_pixels.shape[0], cap, replace=False)]
-        # Repeat 6× so skin tones cannot be outvoted during clustering
         training = np.vstack([training] + [skin_sample] * 6)
 
-    # --- Initial cluster centres: skin anchors + kmeans++ for the rest ---
+    # Initial cluster centres: skin anchors + kmeans++ for the rest
     n_anchors = min(len(_SKIN_ANCHORS_LAB), color_count)
     anchors = _SKIN_ANCHORS_LAB[:n_anchors]
 
@@ -91,17 +85,15 @@ def reduce_colors_kmeans(image: np.ndarray, color_count: int):
     else:
         init_centers = anchors.astype(np.float32)
 
-    # --- Fit ---
     kmeans = MiniBatchKMeans(
         n_clusters=color_count,
         init=init_centers,
-        n_init=1,          # custom init centres, no need to restart
+        n_init=1,
         batch_size=2048,
         random_state=42,
     )
     kmeans.fit(training.astype(np.float32))
 
-    # --- Assign all pixels ---
     kmeans_labels = kmeans.predict(all_pixels.astype(np.float32)).astype(np.int64)
     centers_rgb = (
         color.lab2rgb(kmeans.cluster_centers_.reshape(1, -1, 3)).reshape(-1, 3) * 255

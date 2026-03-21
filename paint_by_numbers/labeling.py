@@ -1,28 +1,31 @@
-import os
-import math
+"""Draws numbered labels onto segmented output images."""
+
 import logging
-import numpy as np
+import math
+import os
+
 import cv2
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from skimage.measure import regionprops
 from skimage.segmentation import mark_boundaries
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+logger = logging.getLogger(__name__)
 
 
-def load_font(path, size):
+def _load_font(path, size):
     try:
         return ImageFont.truetype(path, size=size)
     except IOError:
         return ImageFont.load_default()
 
 
-def draw_labels_on_image(image, region_props, label_map, font_range):
+def _draw_labels_on_image(image, region_props, label_map, font_range):
     draw = ImageDraw.Draw(image)
     min_f, max_f = font_range
     fonts = {}
 
-    for seg_id, label in label_map.items():
+    for seg_id, lbl in label_map.items():
         prop = region_props.get(seg_id)
         if prop is None:
             continue
@@ -31,10 +34,10 @@ def draw_labels_on_image(image, region_props, label_map, font_range):
         font_size = int(np.clip(math.sqrt(prop.area) * 0.45, min_f, max_f))
 
         if font_size not in fonts:
-            fonts[font_size] = load_font("DejaVuSans-Bold.ttf", font_size)
+            fonts[font_size] = _load_font("DejaVuSans-Bold.ttf", font_size)
 
         font = fonts[font_size]
-        text = str(label)
+        text = str(lbl)
         bbox = font.getbbox(text)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
 
@@ -48,14 +51,27 @@ def create_labeled_image(
     rag_label_image,
     kmeans_labels,
     border_color,
-    debug_folder,
+    output_dir,
     param_str,
     scale_factor=1,
-    save_modifier=""
+    save_modifier="",
 ):
-    logging.info(f"Labeling {param_str}")
+    """Create coloured and white labeled output images.
 
-    # Fast mapping: RAG segment -> most common KMeans label
+    Parameters
+    ----------
+    kmeans_image : (H, W, 3) uint8
+    rag_label_image : (H, W) int
+    kmeans_labels : flat int array
+    border_color : (3,) uint8
+    output_dir : str
+    param_str : str
+    scale_factor : float
+    save_modifier : str
+    """
+    logger.info("Labeling %s", param_str)
+
+    # Map RAG segment -> most common KMeans label
     flat_rag = rag_label_image.ravel()
     flat_km = kmeans_labels.ravel()
 
@@ -63,23 +79,17 @@ def create_labeled_image(
     num_km = int(flat_km.max()) + 1
 
     combined = flat_rag.astype(np.int64) * num_km + flat_km
-    counts = np.bincount(combined, minlength=num_rag * num_km)
-    counts = counts.reshape(num_rag, num_km)
+    counts = np.bincount(combined, minlength=num_rag * num_km).reshape(num_rag, num_km)
     modes = np.argmax(counts, axis=1)
 
     label_map = {int(i): int(modes[i]) for i in np.unique(flat_rag)}
 
-    # Resize images
+    # Resize
     h, w = kmeans_image.shape[:2]
     new_size = (int(w * scale_factor), int(h * scale_factor))
 
-    bg_color = Image.fromarray(kmeans_image).resize(
-        new_size, Image.Resampling.LANCZOS
-    )
-
-    rag_up = cv2.resize(
-        rag_label_image, new_size, interpolation=cv2.INTER_NEAREST
-    )
+    bg_color = Image.fromarray(kmeans_image).resize(new_size, Image.Resampling.LANCZOS)
+    rag_up = cv2.resize(rag_label_image, new_size, interpolation=cv2.INTER_NEAREST)
 
     # Region centroids
     props = regionprops(rag_up + 1)
@@ -87,34 +97,22 @@ def create_labeled_image(
 
     # Boundaries
     blank = np.ones((new_size[1], new_size[0], 3), dtype=np.float32)
-    boundaries = mark_boundaries(
-        blank, rag_up, color=np.array(border_color) / 255.0
-    )
+    boundaries = mark_boundaries(blank, rag_up, color=np.array(border_color) / 255.0)
     boundaries = Image.fromarray((boundaries * 255).astype(np.uint8))
 
-    # Font sizing
     font_range = (1 * scale_factor, 5 * scale_factor)
 
-    # Colored version
-    colored = draw_labels_on_image(
-        bg_color.copy(), region_props, label_map, font_range
-    )
+    # Coloured version
+    colored = _draw_labels_on_image(bg_color.copy(), region_props, label_map, font_range)
     colored = Image.blend(colored, boundaries, alpha=0.5)
 
     # White version
     white = Image.new("RGB", new_size, "white")
-    white = draw_labels_on_image(
-        white, region_props, label_map, font_range
-    )
+    white = _draw_labels_on_image(white, region_props, label_map, font_range)
     white = Image.blend(white, boundaries, alpha=0.5)
 
-    # Save
-    os.makedirs(debug_folder, exist_ok=True)
-    colored.save(os.path.join(
-        debug_folder, f"labeled_image_{param_str}{save_modifier}.png"
-    ))
-    white.save(os.path.join(
-        debug_folder, f"labeled_image_no_color_{param_str}{save_modifier}.png"
-    ))
+    os.makedirs(output_dir, exist_ok=True)
+    colored.save(os.path.join(output_dir, f"labeled_image_{param_str}{save_modifier}.png"))
+    white.save(os.path.join(output_dir, f"labeled_image_no_color_{param_str}{save_modifier}.png"))
 
-    logging.info("Done")
+    logger.info("Labeled images saved")

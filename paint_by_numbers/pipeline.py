@@ -1,59 +1,46 @@
-"""
-runner.py — End-to-end pipeline for a single parameter configuration.
+"""End-to-end pipeline for a single parameter configuration.
 
 Orchestrates:
-  1. Felzenszwalb segmentation  (make_shapes)
-  2. Per-segment average colour  (fast_label_avg_image)
-  3. KMeans colour reduction     (reduce_colors_kmeans)
+  1. Felzenszwalb segmentation
+  2. Per-segment average colour
+  3. KMeans colour reduction
   4. Segmentation post-processing (thickness / 4-connectivity / hole fill)
-  5. Segment merging by shared KMeans ID  (merge_segments_by_kmeans_adjacency)
+  5. Segment merging by shared KMeans ID
   6. Colour palette + labeled output
 """
 
+import logging
 import os
 import shutil
 import time
-import logging
 
 import numpy as np
 import imageio.v2 as imageio
 from PIL import Image, ImageDraw
-from skimage.segmentation import find_boundaries
 
-from segmentation import perform_rag_merging_fast
-from color_reduction import reduce_colors_kmeans
-from palette import create_color_palette
-from labeling import create_labeled_image
-from main_utils import (
-    LOG_PREFIX,
-    format_param,
-    make_shapes,
+from paint_by_numbers.segmentation import felzenszwalb_segment
+from paint_by_numbers.color_reduction import reduce_colors_kmeans
+from paint_by_numbers.palette import create_color_palette
+from paint_by_numbers.labeling import create_labeled_image
+from paint_by_numbers.postprocessing import (
     enforce_4_connectivity,
-    enforce_minimum_thickness_fastest,
+    enforce_minimum_thickness,
     fill_segmentation_holes,
-    fast_label_avg_image,
-    map_kmeans_to_slic,
-    set_log_prefix,
 )
+from paint_by_numbers.utils import format_param, fast_label_avg_image, map_kmeans_to_slic
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Global run counter (cosmetic console output only)
-# ---------------------------------------------------------------------------
 _RUN_INDEX = 0
 
 
-def _log(msg: str, extra_tabs: int = 0) -> None:
-    prefix = LOG_PREFIX + "\t" * extra_tabs
-    print(f"{prefix}{msg}")
-
-
 # ---------------------------------------------------------------------------
-# Grid overlay (used to preview 1 cm grid on the canvas)
+# Grid overlay
 # ---------------------------------------------------------------------------
 
-def draw_cm_grid_overlay(img_array: np.ndarray, cols: int = 70, rows: int = 100, line_width: int = 1) -> np.ndarray:
+def draw_cm_grid_overlay(
+    img_array: np.ndarray, cols: int = 70, rows: int = 100, line_width: int = 1,
+) -> np.ndarray:
     """Overlay a centimetre grid on *img_array* and return the result as uint8 RGB."""
     img = Image.fromarray(img_array.astype(np.uint8)).convert("RGB")
     draw = ImageDraw.Draw(img)
@@ -74,21 +61,10 @@ def draw_cm_grid_overlay(img_array: np.ndarray, cols: int = 70, rows: int = 100,
 # ---------------------------------------------------------------------------
 
 def _copy_to_compare_views(
-    *,
-    base_outdir: str,
-    prezoom: float,
-    scale: float,
-    sigma: float,
-    threshold: float,
-    color_count: int,
-    minsizefactor: float,
-    filename: str,
-    src_path: str,
-) -> None:
-    """
-    Copy *src_path* into one flat folder per swept parameter so it is easy to
-    compare how changing a single parameter affects the output.
-    """
+    *, base_outdir, prezoom, scale, sigma, threshold, color_count,
+    minsizefactor, filename, src_path,
+):
+    """Copy *src_path* into per-parameter folders for easy comparison."""
     compare_dirs = [
         os.path.join(base_outdir, f"zoom{format_param(prezoom)}"),
         os.path.join(base_outdir, f"scale{format_param(scale)}"),
@@ -116,7 +92,7 @@ class _UnionFind:
 
     def find(self, x: int) -> int:
         while self.parent[x] != x:
-            self.parent[x] = self.parent[self.parent[x]]  # path compression
+            self.parent[x] = self.parent[self.parent[x]]
             x = self.parent[x]
         return x
 
@@ -150,11 +126,9 @@ def merge_segments_by_kmeans_adjacency(
     slic_labeled_image: np.ndarray,
     slic_to_kmeans: dict,
 ) -> np.ndarray:
-    """
-    Merge adjacent segments that share the same KMeans colour ID.
+    """Merge adjacent segments that share the same KMeans colour ID.
 
-    Updates *slic_to_kmeans* in-place and returns the new label image
-    (contiguous IDs starting at 0).
+    Updates *slic_to_kmeans* in-place and returns the new label image.
     """
     lbl = slic_labeled_image.astype(np.int32, copy=False)
     max_seg = int(lbl.max())
@@ -170,7 +144,9 @@ def merge_segments_by_kmeans_adjacency(
     for u, v in pairs[kmeans_lut[a] == kmeans_lut[b]]:
         uf.union(int(u), int(v))
 
-    roots = np.fromiter((uf.find(i) for i in range(max_seg + 1)), dtype=np.int32, count=max_seg + 1)
+    roots = np.fromiter(
+        (uf.find(i) for i in range(max_seg + 1)), dtype=np.int32, count=max_seg + 1,
+    )
     _, new_ids = np.unique(roots, return_inverse=True)
     seg_to_merged = new_ids.astype(np.int32)
 
@@ -202,15 +178,9 @@ def run_single_config(
     args,
     minsizefactor: float,
 ) -> None:
-    """
-    Execute one full Paint-by-Numbers pipeline run for the given parameters.
-
-    Parameters mirror the argparse args in main.py.  The function is designed
-    to be called in a grid-search loop.
-    """
+    """Execute one full Paint-by-Numbers pipeline run for the given parameters."""
     global _RUN_INDEX
 
-    # Build unique string identifiers used for file naming and folder keys
     param_str = (
         f"zm{format_param(prezoom)}_"
         f"sc{format_param(scale)}_"
@@ -233,11 +203,9 @@ def run_single_config(
     os.makedirs(debug_folder, exist_ok=True)
 
     _RUN_INDEX += 1
-    set_log_prefix("")
-    print(f"run{_RUN_INDEX}")
-    set_log_prefix("\t")
-    _log(f"params: {param_str}  jointhresh={format_param(threshold)}")
-    _log(f"out:    {debug_folder}")
+    logger.info("=== Run %d ===", _RUN_INDEX)
+    logger.info("params: %s  jointhresh=%s", param_str, format_param(threshold))
+    logger.info("out:    %s", debug_folder)
 
     # Cached output paths
     kmeans_image_path = os.path.join(debug_folder, f"kmeans_image_{param_str}.png")
@@ -248,10 +216,7 @@ def run_single_config(
     cache_files = [kmeans_image_path, kmeans_centers_path, kmeans_labels_path, slic_labeled_image_path]
 
     if all(os.path.isfile(p) for p in cache_files):
-        # ----------------------------------------------------------------
-        # Cache hit — load saved results and skip heavy computation
-        # ----------------------------------------------------------------
-        _log("Cache hit — loading saved results")
+        logger.info("Cache hit -- loading saved results")
         kmeans_image = imageio.imread(kmeans_image_path)
         reduced_colors = np.load(kmeans_centers_path)
         kmeans_labels = np.load(kmeans_labels_path).astype(np.int64)
@@ -265,27 +230,21 @@ def run_single_config(
         if not args.save:
             return
     else:
-        # ----------------------------------------------------------------
-        # Full run — segment → average colour → kmeans → post-process
-        # ----------------------------------------------------------------
-
         # 1. Felzenszwalb segmentation
-        _log("Segmenting…")
         t0 = time.time()
-        slic_labeled_image = make_shapes(
-            segment_count=scale,
+        slic_labeled_image = felzenszwalb_segment(
+            scale=scale,
             image=image,
-            sigma=sigma * prezoom,  # scale sigma with zoom level
+            sigma=sigma * prezoom,
             minsizefactor=minsizefactor,
             prezoom=prezoom,
         )
-        _log(f"Segmentation done ({time.time() - t0:.2f}s)")
+        logger.info("Segmentation done (%.2fs)", time.time() - t0)
 
         # 2. Per-segment average colour image
-        _log("Building averaged colour image…")
         t0 = time.time()
         simpler_image = fast_label_avg_image(slic_labeled_image, image)
-        _log(f"Done ({time.time() - t0:.2f}s)")
+        logger.info("Averaged colour image done (%.2fs)", time.time() - t0)
 
         if args.save:
             imageio.imwrite(
@@ -294,37 +253,29 @@ def run_single_config(
             )
 
         # 3. KMeans colour reduction
-        _log("KMeans colour reduction…")
         t0 = time.time()
         kmeans_image, reduced_colors, kmeans_labels = reduce_colors_kmeans(simpler_image, int(color_count))
         imageio.imwrite(kmeans_image_path, kmeans_image)
-        _log(f"Done ({time.time() - t0:.2f}s)")
+        logger.info("KMeans colour reduction done (%.2fs)", time.time() - t0)
 
-        # 4. Segmentation post-processing
-        #    Pipeline: raw → enforce thickness → enforce 4-connectivity → fill holes
-        #    (v4 consistently gives the best results for PBN output)
-        _log("Post-processing segmentation…")
+        # 4. Post-processing variants
         t0 = time.time()
 
-        v0 = slic_labeled_image                                              # raw
-        v1 = fill_segmentation_holes(enforce_4_connectivity(v0.copy()))     # 4-conn → fill
-        v2 = fill_segmentation_holes(enforce_minimum_thickness_fastest(     # thickness → fill
-            v0.copy(), args.min_thickness))
-        v3 = fill_segmentation_holes(enforce_minimum_thickness_fastest(     # 4-conn → thickness → fill
-            v1.copy(), args.min_thickness))
-        v4 = fill_segmentation_holes(enforce_4_connectivity(v2.copy()))     # thickness → 4-conn → fill  ← USED
+        v0 = slic_labeled_image
+        v1 = fill_segmentation_holes(enforce_4_connectivity(v0.copy()))
+        v2 = fill_segmentation_holes(enforce_minimum_thickness(v0.copy(), args.min_thickness))
+        v3 = fill_segmentation_holes(enforce_minimum_thickness(v1.copy(), args.min_thickness))
+        v4 = fill_segmentation_holes(enforce_4_connectivity(v2.copy()))
 
-        slic_labeled_image = v4
+        slic_labeled_image = v4  # thickness -> 4-conn -> fill gives best results
 
-        # Save KMeans previews for each variant (useful during parameter tuning)
         for name, seg in [("v0_raw", v0), ("v1_4conn", v1), ("v2_thick", v2),
                           ("v3_4conn_then_thick", v3), ("v4_thick_then_4conn", v4)]:
             tmp_img, _, _ = reduce_colors_kmeans(fast_label_avg_image(seg, image), int(color_count))
             imageio.imwrite(os.path.join(debug_folder, f"kmeans_{name}_{param_str}.png"), tmp_img)
 
-        _log(f"Post-processing done ({time.time() - t0:.2f}s)")
+        logger.info("Post-processing done (%.2fs)", time.time() - t0)
 
-        # Copy best result to per-parameter compare folders
         _copy_to_compare_views(
             base_outdir=outdir, prezoom=prezoom, scale=scale, sigma=sigma,
             threshold=threshold, color_count=color_count, minsizefactor=minsizefactor,
@@ -338,11 +289,7 @@ def run_single_config(
         else:
             return
 
-    # ----------------------------------------------------------------
     # Palette + labeling (only reached when args.save is True)
-    # ----------------------------------------------------------------
-
-    # Colour usage statistics
     unique_labels, counts = np.unique(kmeans_labels, return_counts=True)
     color_percentages = [
         {
@@ -354,20 +301,15 @@ def run_single_config(
         for lbl, cnt in zip(unique_labels, counts)
     ]
 
-    _log("Generating colour palette…")
     t0 = time.time()
     create_color_palette(reduced_colors, color_percentages, debug_folder, param_str)
-    _log(f"Done ({time.time() - t0:.2f}s)")
+    logger.info("Colour palette done (%.2fs)", time.time() - t0)
 
-    # Map segments → KMeans IDs then merge adjacent same-colour regions
-    _log("Mapping segments → KMeans and merging…")
     t0 = time.time()
     slic_to_kmeans_dict, _ = map_kmeans_to_slic(slic_labeled_image, kmeans_labels)
     slic_labeled_image = merge_segments_by_kmeans_adjacency(slic_labeled_image, slic_to_kmeans_dict)
-    _log(f"Done ({time.time() - t0:.2f}s)")
+    logger.info("Segment merging done (%.2fs)", time.time() - t0)
 
-    # Labeled output (coloured + white/line-art versions)
-    _log("Creating labeled output images…")
     t0 = time.time()
     create_labeled_image(
         kmeans_image,
@@ -378,4 +320,4 @@ def run_single_config(
         param_str,
         scale_factor=args.label_scale_factor,
     )
-    _log(f"Done ({time.time() - t0:.2f}s)")
+    logger.info("Labeled images done (%.2fs)", time.time() - t0)

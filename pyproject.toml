@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "paint-by-numbers"
+version = "0.1.0"
+description = "Converts a photo into a numbered, segmented paint-by-numbers image."
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "scipy",
+    "scikit-image",
+    "scikit-learn",
+    "Pillow",
+    "imageio",
+    "opencv-python",
+]
+
+[project.optional-dependencies]
+explore = [
+    "streamlit",
+    "pandas",
+    "matplotlib",
+]
+
+[project.scripts]
+paint-by-numbers = "paint_by_numbers.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["paint_by_numbers*"]

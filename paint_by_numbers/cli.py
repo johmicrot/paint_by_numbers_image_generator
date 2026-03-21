@@ -1,37 +1,29 @@
-"""
-main.py — CLI entry point for the Paint-by-Numbers grid search.
-
-Loops over all combinations of the supplied parameter lists, loading and
-(optionally) zooming the input image once per zoom level, then delegates
-each configuration to run_single_config() in runner.py.
-"""
+"""CLI entry point for the Paint-by-Numbers grid search."""
 
 import argparse
+import logging
 from itertools import product
 
 import numpy as np
 from scipy.ndimage import zoom
 from skimage import io
 
-from runner import run_single_config
+from paint_by_numbers.pipeline import run_single_config
 
+logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Argument parsing
-# ---------------------------------------------------------------------------
 
 def parse_arguments():
     p = argparse.ArgumentParser(description="Paint-by-Numbers image generator")
 
-    p.add_argument("--input", default="images/weddingdraw_c4_sat_blur-2.jpg",
+    p.add_argument("--input", default="images/input.jpg",
                    help="Path to the source image.")
-    p.add_argument("--outdir", default="results-try4/GS1-zoom-{current_zoom}",
+    p.add_argument("--outdir", default="results/GS1-zoom-{current_zoom}",
                    help="Output directory template. '{current_zoom}' is replaced per zoom level.")
 
     # --- Grid-search parameters (all accept one or more values) ---
     p.add_argument("--prezoom", type=float, nargs="+", default=[3],
-                   help="Pre-zoom factor(s) applied to the image before segmentation. "
-                        "Higher values increase resolution and detail.")
+                   help="Pre-zoom factor(s) applied to the image before segmentation.")
     p.add_argument("--scale", type=float, nargs="+", default=[5],
                    help="Felzenszwalb scale parameter(s). Higher = larger / fewer segments.")
     p.add_argument("--sigma_values", type=float, nargs="+", default=[0, 1.0, 2],
@@ -51,23 +43,24 @@ def parse_arguments():
                    help="Upscale factor applied when rendering the labeled output image.")
     p.add_argument("--border", default="50,50,50",
                    help="RGB border colour between segments, e.g. '50,50,50'.")
-    p.add_argument("--save", type=bool, default=False,
-                   help="Save intermediate files (simplified image, .npy arrays, palette, labels). "
-                        "When False, only the KMeans preview PNG is written.")
-    p.add_argument("--debug", type=bool, default=False,
+    p.add_argument("--save", action="store_true",
+                   help="Save intermediate files (simplified image, .npy arrays, palette, labels).")
+    p.add_argument("--debug", action="store_true",
                    help="Enable verbose debug output.")
 
     return p.parse_args()
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
 def main():
     args = parse_arguments()
 
-    # Validate border colour early so we fail fast
+    logging.basicConfig(
+        level=logging.DEBUG if args.debug else logging.INFO,
+        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    # Validate border colour early
     try:
         border_color = np.array([int(c) for c in args.border.split(",")], dtype=np.uint8)
         if border_color.size != 3:
@@ -85,10 +78,8 @@ def main():
     )
 
     for color_count, scale, sigma, threshold, minsizefactor, prezoom in param_grid:
-        # Resolve output directory (zoom embedded in path for easy browsing)
         current_outdir = args.outdir.replace("{current_zoom}", str(float(prezoom)))
 
-        # Load + optionally zoom the image
         image = io.imread(args.input)
         if prezoom != 1.0:
             zoom_factors = (prezoom, prezoom, 1) if image.ndim == 3 else (prezoom, prezoom)
@@ -109,7 +100,7 @@ def main():
             minsizefactor=float(minsizefactor),
         )
 
-    print("Grid search complete.")
+    logger.info("Grid search complete.")
 
 
 if __name__ == "__main__":
