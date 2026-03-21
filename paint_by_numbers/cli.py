@@ -13,6 +13,44 @@ from paint_by_numbers.pipeline import run_single_config
 logger = logging.getLogger(__name__)
 
 
+def _crop_preview(image: np.ndarray, crop_fraction: float, center_xy: tuple[float, float]) -> np.ndarray:
+    """Crop a square region from *image* for fast preview runs.
+
+    Parameters
+    ----------
+    image : (H, W, 3) or (H, W) array
+    crop_fraction : fraction of image *area* to keep (0.2 = 20%)
+    center_xy : (cx, cy) as fractions of width/height (0-1)
+
+    Returns
+    -------
+    Cropped array.
+    """
+    import math
+    h, w = image.shape[:2]
+    cx_frac, cy_frac = center_xy
+
+    # Side length: sqrt(fraction) * min(h, w) gives roughly `fraction` of the area
+    side = int(math.sqrt(crop_fraction) * min(h, w))
+    side = max(side, 1)
+
+    # Center pixel
+    cx = int(cx_frac * w)
+    cy = int(cy_frac * h)
+
+    # Clamp so the crop stays within bounds
+    x0 = max(0, min(cx - side // 2, w - side))
+    y0 = max(0, min(cy - side // 2, h - side))
+    x1 = x0 + side
+    y1 = y0 + side
+
+    logger.info(
+        "Preview crop: %d x %d region at (%d, %d) -- %.0f%% of %d x %d",
+        side, side, x0, y0, crop_fraction * 100, w, h,
+    )
+    return image[y0:y1, x0:x1]
+
+
 def parse_arguments():
     p = argparse.ArgumentParser(description="Paint-by-Numbers image generator")
 
@@ -48,6 +86,17 @@ def parse_arguments():
     p.add_argument("--debug", action="store_true",
                    help="Enable verbose debug output.")
 
+    # --- Preview mode (fast grid search on a crop) ---
+    p.add_argument("--preview", action="store_true",
+                   help="Crop a small region of the image before processing. "
+                        "Much faster for parameter tuning.")
+    p.add_argument("--preview_crop", type=float, default=0.2,
+                   help="Fraction of the image area to keep in preview mode (default: 0.2). "
+                        "The crop is square with side = sqrt(fraction) * min(H,W).")
+    p.add_argument("--preview_center", default="0.5,0.33",
+                   help="Center of the preview crop as 'X,Y' fractions (default: '0.5,0.33' = "
+                        "center-top third). 0,0 is top-left; 1,1 is bottom-right.")
+
     return p.parse_args()
 
 
@@ -68,6 +117,17 @@ def main():
     except ValueError:
         raise SystemExit('Error: --border must be "R,G,B" e.g. "50,50,50"')
 
+    # Parse preview center
+    preview_center = None
+    if args.preview:
+        try:
+            parts = [float(v) for v in args.preview_center.split(",")]
+            if len(parts) != 2:
+                raise ValueError
+            preview_center = (parts[0], parts[1])
+        except ValueError:
+            raise SystemExit('Error: --preview_center must be "X,Y" e.g. "0.5,0.33"')
+
     param_grid = product(
         args.colors,
         args.scale,
@@ -87,6 +147,9 @@ def main():
 
         if image.dtype != np.uint8:
             image = (image * 255).astype(np.uint8)
+
+        if args.preview:
+            image = _crop_preview(image, args.preview_crop, preview_center)
 
         run_single_config(
             image=image,

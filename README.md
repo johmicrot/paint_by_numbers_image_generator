@@ -73,6 +73,21 @@ All list parameters accept one or more space-separated values; every combination
 | `--label_scale_factor` | `2` | Upscale factor for labeled output. |
 | `--save` | off | Save all intermediate files (palette, labels, .npy). |
 | `--debug` | off | Enable verbose debug logging. |
+| `--preview` | off | Crop a small region before processing for fast parameter tuning. |
+| `--preview_crop` | `0.2` | Fraction of image area to keep in preview mode (0.2 = 20%). |
+| `--preview_center` | `0.5,0.33` | Center of preview crop as `X,Y` fractions. Default is center of top third. |
+
+### Preview Mode
+
+Use `--preview` to run the full pipeline on a small crop instead of the whole image. Great for quickly dialling in parameters before committing to a full run.
+
+```bash
+# Default: 20% area, centered on top-third (faces are usually there)
+python -m paint_by_numbers --input photo.jpg --preview
+
+# Larger crop, custom center point
+python -m paint_by_numbers --input photo.jpg --preview --preview_crop 0.4 --preview_center 0.6,0.25
+```
 
 ### `tools/divider.py` (standalone)
 
@@ -90,7 +105,8 @@ streamlit run tools/explore_gridsearch.py
 
 ## Typical Workflow
 
-1. **Grid search** -- Run with multiple parameter values to find the best look.
-2. **Browse results** -- Use the Streamlit explorer to compare outputs.
-3. **Full save** -- Re-run with `--save` for your chosen parameters.
-4. **Print prep** -- Run `tools/divider.py` to split into A4 pages.
+1. **Preview** -- Run with `--preview` to quickly test parameters on a small crop.
+2. **Grid search** -- Run without `--preview` on the full image with your best parameter ranges.
+3. **Browse results** -- Use the Streamlit explorer to compare outputs.
+4. **Full save** -- Re-run with `--save` for your chosen parameters.
+5. **Print prep** -- Run `tools/divider.py` to split into A4 pages.
