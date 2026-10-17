@@ -3,8 +3,10 @@
 Run with: streamlit run tools/explore_gridsearch.py
 """
 
-import os
 import glob
+import json
+import os
+import re
 
 import pandas as pd
 import streamlit as st
@@ -23,45 +25,56 @@ if not os.path.exists(root_dir):
     st.error(f"Directory '{root_dir}' not found. Please check the path.")
     st.stop()
 
+# filename prefix -> (column name, parser)
+_PARAM_SPEC = {
+    "clr": ("Colors", int),
+    "sm": ("Smooth", lambda s: float(s.replace("p", "."))),
+    "ma": ("MinArea", int),
+    "bs": ("BoundarySigma", lambda s: float(s.replace("p", "."))),
+    "mw": ("MinWidth", int),
+}
+_PART_RE = re.compile(r"^([a-z]+)(.+)$")
+
 
 # --- Data loading ---
 @st.cache_data
 def load_data(directory):
     data = []
-    files = glob.glob(os.path.join(directory, "**", "runs", "**", "kmeans_*.png"), recursive=True)
+    files = glob.glob(os.path.join(directory, "**", "runs", "**", "quantized_*.png"), recursive=True)
 
     for f in files:
         basename = os.path.basename(f)
-        parts = basename.replace(".png", "").split("_")
+        param_str = basename[len("quantized_"):-len(".png")]
+        row = {"filepath": f, "params": param_str}
 
-        params = {"filepath": f, "filename": basename}
-
-        for part in parts:
+        for part in param_str.split("_"):
+            m = _PART_RE.match(part)
+            if not m or m.group(1) not in _PARAM_SPEC:
+                continue
+            col, parse = _PARAM_SPEC[m.group(1)]
             try:
-                if part.startswith("zm"):
-                    params["Zoom"] = float(part[2:].replace("p", "."))
-                if part.startswith("sc"):
-                    params["Scale"] = float(part[2:].replace("p", "."))
-                if part.startswith("msf"):
-                    params["MinSize"] = float(part[3:].replace("p", "."))
-                if part.startswith("sig"):
-                    params["Sigma"] = float(part[3:].replace("p", "."))
-                if part.startswith("thr"):
-                    params["Threshold"] = float(part[3:].replace("p", "."))
-                if part.startswith("clr"):
-                    params["Colors"] = int(part[3:])
+                row[col] = parse(m.group(2))
             except ValueError:
                 continue
 
-        data.append(params)
+        stats_path = os.path.join(os.path.dirname(f), f"stats_{param_str}.json")
+        if os.path.isfile(stats_path):
+            try:
+                with open(stats_path) as fh:
+                    s = json.load(fh)
+                row["Regions"] = s.get("regions")
+                row["MedianArea"] = s.get("area_median")
+                row["Seconds"] = s.get("seconds")
+            except (OSError, ValueError):
+                pass
+
+        data.append(row)
 
     df = pd.DataFrame(data)
-    required_cols = ["Zoom", "Scale", "MinSize", "Sigma", "Threshold", "Colors"]
-    existing_cols = [c for c in required_cols if c in df.columns]
-
-    if len(existing_cols) > 0:
-        df = df.dropna(subset=existing_cols)
-
+    param_cols = [c for c, _ in _PARAM_SPEC.values() if c in df.columns]
+    if param_cols:
+        df = df.dropna(subset=param_cols)
+        df = df.sort_values(param_cols).reset_index(drop=True)
     return df
 
 
@@ -69,11 +82,10 @@ df = load_data(root_dir)
 
 if df.empty:
     st.warning(
-        f"No valid grid-search images found in '{root_dir}'.\n\n"
+        f"No grid-search images found in '{root_dir}'.\n\n"
         "Check that:\n"
         "1. You ran the pipeline.\n"
-        "2. The folder structure is `runs/run_name/kmeans_*.png`.\n"
-        "3. The filenames include parameters (e.g., `_sc100_`)."
+        "2. The folder structure is `runs/<params>/quantized_<params>.png`."
     )
     st.stop()
 
@@ -83,34 +95,20 @@ st.sidebar.header("Filters")
 
 def create_filter(label, column_name):
     if column_name not in df.columns:
-        return None
+        return "All"
     unique_vals = sorted(df[column_name].unique())
-    options = ["All"] + unique_vals
-    return st.sidebar.select_slider(label, options=options, value="All")
+    if len(unique_vals) < 2:
+        return "All"
+    return st.sidebar.select_slider(label, options=["All"] + unique_vals, value="All")
 
 
-sel_zoom = create_filter("Zoom", "Zoom")
-sel_scale = create_filter("Scale", "Scale")
-sel_msf = create_filter("Min Size", "MinSize")
-sel_sigma = create_filter("Sigma", "Sigma")
-sel_thresh = create_filter("Merge Threshold", "Threshold")
-sel_colors = create_filter("Colors", "Colors")
-
-# --- Filtering ---
 filtered_df = df.copy()
+for col, _ in _PARAM_SPEC.values():
+    sel = create_filter(col, col)
+    if sel != "All":
+        filtered_df = filtered_df[filtered_df[col] == sel]
 
-if sel_zoom != "All":
-    filtered_df = filtered_df[filtered_df["Zoom"] == sel_zoom]
-if sel_scale != "All":
-    filtered_df = filtered_df[filtered_df["Scale"] == sel_scale]
-if sel_msf != "All":
-    filtered_df = filtered_df[filtered_df["MinSize"] == sel_msf]
-if sel_sigma != "All":
-    filtered_df = filtered_df[filtered_df["Sigma"] == sel_sigma]
-if sel_thresh != "All":
-    filtered_df = filtered_df[filtered_df["Threshold"] == sel_thresh]
-if sel_colors != "All":
-    filtered_df = filtered_df[filtered_df["Colors"] == sel_colors]
+columns = st.sidebar.slider("Columns", 1, 4, 3)
 
 # --- Display ---
 st.write(f"### Showing {len(filtered_df)} result(s)")
@@ -118,18 +116,72 @@ st.write(f"### Showing {len(filtered_df)} result(s)")
 if len(filtered_df) == 0:
     st.info("Try adjusting the filters to be less restrictive.")
 else:
-    cols = st.columns(3)
+    cols = st.columns(columns)
     for idx, row in filtered_df.reset_index().iterrows():
-        col = cols[idx % 3]
-        with col:
+        with cols[idx % columns]:
             st.image(row["filepath"], use_container_width=True)
             caption = (
-                f"**Sc:** {row.get('Scale')} | **Sig:** {row.get('Sigma')} | "
-                f"**Thr:** {row.get('Threshold')}\n"
-                f"**Min:** {row.get('MinSize')} | **Zm:** {row.get('Zoom')}"
+                f"**Colors** {row.get('Colors')} | **Smooth** {row.get('Smooth')} | "
+                f"**MinArea** {row.get('MinArea')} | **Sigma** {row.get('BoundarySigma')}"
             )
+            if "Regions" in row and pd.notna(row.get("Regions")):
+                caption += f"  \n**Regions** {int(row['Regions'])} | **Median area** {row.get('MedianArea'):.0f} px"
             st.markdown(caption)
-            st.text(row["filename"])
+            st.text(row["params"])
 
 with st.expander("See Raw Dataframe"):
-    st.dataframe(filtered_df)
+    st.dataframe(filtered_df.drop(columns=["filepath"]))
+
+
+# --- Run details: every output file of one run -------------------------------
+st.divider()
+st.write("### Run details")
+
+if len(filtered_df) == 0:
+    st.stop()
+
+choice = st.selectbox("Run", filtered_df["params"].tolist())
+row = filtered_df[filtered_df["params"] == choice].iloc[0]
+run_dir = os.path.dirname(row["filepath"])
+
+
+def _output(prefix, ext="png"):
+    path = os.path.join(run_dir, f"{prefix}_{choice}.{ext}")
+    return path if os.path.isfile(path) else None
+
+
+outline_png = _output("labeled_outline")
+colored_png = _output("labeled")
+palette_png = _output("palette")
+palette_csv = _output("palette", "csv")
+svg_outline = _output("pbn_outline", "svg")
+svg_color = _output("pbn_color", "svg")
+
+st.caption(run_dir)
+
+if outline_png is None:
+    st.info("Only the preview exists for this run. Re-run it with `--save` to generate "
+            "the sheets, the palette and the SVGs.")
+    st.image(row["filepath"], use_container_width=True)
+else:
+    tabs = st.tabs(["Outline sheet", "Colour sheet", "Palette", "Preview"])
+    with tabs[0]:
+        st.image(outline_png, use_container_width=True)
+    with tabs[1]:
+        st.image(colored_png, use_container_width=True)
+    with tabs[2]:
+        left, right = st.columns([1, 1])
+        if palette_png:
+            left.image(palette_png, use_container_width=True)
+        if palette_csv:
+            right.dataframe(pd.read_csv(palette_csv), hide_index=True, use_container_width=True)
+    with tabs[3]:
+        st.image(row["filepath"], use_container_width=True)
+
+    dl_cols = st.columns(2)
+    for col, path, label in zip(dl_cols, (svg_outline, svg_color),
+                                ("Download outline SVG", "Download colour SVG")):
+        if path:
+            with open(path, "rb") as fh:
+                col.download_button(label, fh.read(), file_name=os.path.basename(path),
+                                    mime="image/svg+xml")

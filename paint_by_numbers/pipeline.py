@@ -1,323 +1,187 @@
 """End-to-end pipeline for a single parameter configuration.
 
-Orchestrates:
-  1. Felzenszwalb segmentation
-  2. Per-segment average colour
-  3. KMeans colour reduction
-  4. Segmentation post-processing (thickness / 4-connectivity / hole fill)
-  5. Segment merging by shared KMeans ID
-  6. Colour palette + labeled output
+  1. Edge-preserving (mean-shift) smoothing
+  2. Palette fit (KMeans in CIELAB) and per-pixel quantisation
+  3. Region cleanup: boundary smoothing, minimum width, small-region absorption
+  4. With --save: colour sheet, labeled rasters and SVGs
 """
 
+import json
 import logging
 import os
-import shutil
 import time
 
 import numpy as np
-import imageio.v2 as imageio
-from PIL import Image, ImageDraw
+from PIL import Image
 
-from paint_by_numbers.segmentation import felzenszwalb_segment
-from paint_by_numbers.color_reduction import reduce_colors_kmeans
+from paint_by_numbers.color_reduction import fit_palette, quantize
+from paint_by_numbers.labeling import analyze_regions, render_labeled_rasters
 from paint_by_numbers.palette import create_color_palette
-from paint_by_numbers.labeling import create_labeled_image
-from paint_by_numbers.postprocessing import (
-    enforce_4_connectivity,
-    enforce_minimum_thickness,
-    fill_segmentation_holes,
+from paint_by_numbers.regions import (
+    absorb_small_regions,
+    enforce_min_width,
+    label_regions,
+    smooth_boundaries,
 )
-from paint_by_numbers.utils import format_param, fast_label_avg_image, map_kmeans_to_slic
+from paint_by_numbers.smoothing import auto_spatial_radius, mean_shift_smooth
+from paint_by_numbers.svg_export import write_svg
+from paint_by_numbers.utils import format_param
 
 logger = logging.getLogger(__name__)
 
-_RUN_INDEX = 0
 
+def _save_png(path: str, array: np.ndarray) -> None:
+    Image.fromarray(array).save(path)
 
-# ---------------------------------------------------------------------------
-# Grid overlay
-# ---------------------------------------------------------------------------
-
-def draw_cm_grid_overlay(
-    img_array: np.ndarray, cols: int = 70, rows: int = 100, line_width: int = 1,
-) -> np.ndarray:
-    """Overlay a centimetre grid on *img_array* and return the result as uint8 RGB."""
-    img = Image.fromarray(img_array.astype(np.uint8)).convert("RGB")
-    draw = ImageDraw.Draw(img)
-    w, h = img.size
-
-    for i in range(cols + 1):
-        x = round(i * w / cols)
-        draw.line([(x, 0), (x, h)], fill=(255, 255, 255), width=line_width)
-    for j in range(rows + 1):
-        y = round(j * h / rows)
-        draw.line([(0, y), (w, y)], fill=(255, 255, 255), width=line_width)
-
-    return np.array(img)
-
-
-# ---------------------------------------------------------------------------
-# Compare-view helpers
-# ---------------------------------------------------------------------------
-
-def _copy_to_compare_views(
-    *, base_outdir, prezoom, scale, sigma, threshold, color_count,
-    minsizefactor, filename, src_path,
-):
-    """Copy *src_path* into per-parameter folders for easy comparison."""
-    compare_dirs = [
-        os.path.join(base_outdir, f"zoom{format_param(prezoom)}"),
-        os.path.join(base_outdir, f"scale{format_param(scale)}"),
-        os.path.join(base_outdir, f"sigma{format_param(sigma)}"),
-        os.path.join(base_outdir, f"threshold{format_param(threshold)}"),
-        os.path.join(base_outdir, f"colors{int(color_count)}"),
-        os.path.join(base_outdir, f"msf{format_param(minsizefactor)}"),
-    ]
-    for d in compare_dirs:
-        os.makedirs(d, exist_ok=True)
-        try:
-            shutil.copy2(src_path, os.path.join(d, filename))
-        except Exception:
-            pass
-
-
-# ---------------------------------------------------------------------------
-# Segment merging (Union-Find on adjacent same-KMeans segments)
-# ---------------------------------------------------------------------------
-
-class _UnionFind:
-    def __init__(self, n: int):
-        self.parent = np.arange(n, dtype=np.int32)
-        self.rank = np.zeros(n, dtype=np.int8)
-
-    def find(self, x: int) -> int:
-        while self.parent[x] != x:
-            self.parent[x] = self.parent[self.parent[x]]
-            x = self.parent[x]
-        return x
-
-    def union(self, a: int, b: int) -> None:
-        ra, rb = self.find(a), self.find(b)
-        if ra == rb:
-            return
-        if self.rank[ra] < self.rank[rb]:
-            self.parent[ra] = rb
-        elif self.rank[ra] > self.rank[rb]:
-            self.parent[rb] = ra
-        else:
-            self.parent[rb] = ra
-            self.rank[ra] += 1
-
-
-def _adjacent_pairs_4conn(lbl: np.ndarray) -> np.ndarray:
-    """Return all unique 4-connected adjacent label pairs in *lbl*."""
-    pairs = []
-    for a, b in [(lbl[:, :-1], lbl[:, 1:]), (lbl[:-1, :], lbl[1:, :])]:
-        a, b = a.ravel(), b.ravel()
-        mask = a != b
-        pairs.append(np.stack([a[mask], b[mask]], axis=1))
-
-    pairs = np.vstack(pairs).astype(np.int32)
-    lo, hi = np.minimum(pairs[:, 0], pairs[:, 1]), np.maximum(pairs[:, 0], pairs[:, 1])
-    return np.unique(np.stack([lo, hi], axis=1), axis=0)
-
-
-def merge_segments_by_kmeans_adjacency(
-    slic_labeled_image: np.ndarray,
-    slic_to_kmeans: dict,
-) -> np.ndarray:
-    """Merge adjacent segments that share the same KMeans colour ID.
-
-    Updates *slic_to_kmeans* in-place and returns the new label image.
-    """
-    lbl = slic_labeled_image.astype(np.int32, copy=False)
-    max_seg = int(lbl.max())
-
-    kmeans_lut = np.full(max_seg + 1, -1, dtype=np.int32)
-    for seg_id, km_id in slic_to_kmeans.items():
-        if seg_id <= max_seg:
-            kmeans_lut[int(seg_id)] = int(km_id)
-
-    pairs = _adjacent_pairs_4conn(lbl)
-    uf = _UnionFind(max_seg + 1)
-    a, b = pairs[:, 0], pairs[:, 1]
-    for u, v in pairs[kmeans_lut[a] == kmeans_lut[b]]:
-        uf.union(int(u), int(v))
-
-    roots = np.fromiter(
-        (uf.find(i) for i in range(max_seg + 1)), dtype=np.int32, count=max_seg + 1,
-    )
-    _, new_ids = np.unique(roots, return_inverse=True)
-    seg_to_merged = new_ids.astype(np.int32)
-
-    merged = seg_to_merged[lbl]
-
-    new_mapping = {
-        int(mid): int(kmeans_lut[int(np.flatnonzero(seg_to_merged == mid)[0])])
-        for mid in np.unique(merged)
-    }
-    slic_to_kmeans.clear()
-    slic_to_kmeans.update(new_mapping)
-
-    return merged
-
-
-# ---------------------------------------------------------------------------
-# Main pipeline entry point
-# ---------------------------------------------------------------------------
 
 def run_single_config(
     *,
     image: np.ndarray,
     outdir: str,
-    scale: float,
-    prezoom: float,
-    sigma: float,
     color_count: int,
-    threshold: float,
-    args,
-    minsizefactor: float,
-) -> None:
-    """Execute one full Paint-by-Numbers pipeline run for the given parameters."""
-    global _RUN_INDEX
+    smooth: float,
+    min_area: int,
+    boundary_sigma: float,
+    min_width: int = 3,
+    spatial_radius: int = None,
+    work_width: int = 1400,
+    skin_boost: bool = False,
+    save: bool = False,
+    debug: bool = False,
+    no_cache: bool = False,
+    label_scale_factor: float = 2.0,
+    border_color=None,
+    print_width_cm: float = None,
+    seed: int = 0,
+    run_index: int = 0,
+    stage_cache: dict = None,
+) -> dict:
+    """Execute one full pipeline run and return a stats dict.
+
+    *stage_cache* (optional dict shared across grid-search runs) memoises the
+    smoothed image, the palette and the raw quantisation, which depend only on
+    a subset of the parameters, so a grid over min_area / boundary_sigma /
+    min_width costs only the cleanup step per configuration.
+    """
+    if border_color is None:
+        border_color = np.array([50, 50, 50], dtype=np.uint8)
+    if spatial_radius is None:
+        spatial_radius = auto_spatial_radius(image, work_width)
 
     param_str = (
-        f"zm{format_param(prezoom)}_"
-        f"sc{format_param(scale)}_"
-        f"msf{format_param(minsizefactor)}_"
-        f"sig{format_param(sigma)}_"
-        f"thr{format_param(threshold)}_"
-        f"clr{int(color_count)}"
+        f"clr{int(color_count)}_"
+        f"sm{format_param(float(smooth))}_"
+        f"ma{int(min_area)}_"
+        f"bs{format_param(float(boundary_sigma))}_"
+        f"mw{int(min_width)}"
     )
-    run_name = (
-        f"zm-{format_param(prezoom)}_"
-        f"sc-{format_param(scale)}_"
-        f"msf-{format_param(minsizefactor)}_"
-        f"sig-{format_param(sigma)}_"
-        f"thr-{format_param(threshold)}_"
-        f"clr-{int(color_count)}_"
-        f"lsf-{format_param(args.label_scale_factor)}"
-    )
+    run_dir = os.path.join(outdir, "runs", param_str)
+    os.makedirs(run_dir, exist_ok=True)
 
-    debug_folder = os.path.join(outdir, "runs", run_name)
-    os.makedirs(debug_folder, exist_ok=True)
+    logger.info("=== Run %d: %s ===", run_index, param_str)
+    logger.info("out: %s", run_dir)
 
-    _RUN_INDEX += 1
-    logger.info("=== Run %d ===", _RUN_INDEX)
-    logger.info("params: %s  jointhresh=%s", param_str, format_param(threshold))
-    logger.info("out:    %s", debug_folder)
+    quantized_path = os.path.join(run_dir, f"quantized_{param_str}.png")
+    index_path = os.path.join(run_dir, f"index_{param_str}.png")
+    palette_path = os.path.join(run_dir, f"palette_{param_str}.npy")
+    stats_path = os.path.join(run_dir, f"stats_{param_str}.json")
+    cache_files = [quantized_path, index_path, palette_path]
 
-    # Cached output paths
-    kmeans_image_path = os.path.join(debug_folder, f"kmeans_image_{param_str}.png")
-    kmeans_centers_path = os.path.join(debug_folder, f"kmeans_centers_{param_str}.npy")
-    kmeans_labels_path = os.path.join(debug_folder, f"kmeans_labels_{param_str}.npy")
-    slic_labeled_image_path = os.path.join(debug_folder, f"slic_labeled_image_{param_str}.npy")
-
-    cache_files = [kmeans_image_path, kmeans_centers_path, kmeans_labels_path, slic_labeled_image_path]
-
-    if all(os.path.isfile(p) for p in cache_files):
-        logger.info("Cache hit -- loading saved results")
-        kmeans_image = imageio.imread(kmeans_image_path)
-        reduced_colors = np.load(kmeans_centers_path)
-        kmeans_labels = np.load(kmeans_labels_path).astype(np.int64)
-        slic_labeled_image = np.load(slic_labeled_image_path)
-
-        _copy_to_compare_views(
-            base_outdir=outdir, prezoom=prezoom, scale=scale, sigma=sigma,
-            threshold=threshold, color_count=color_count, minsizefactor=minsizefactor,
-            filename=f"kmeans_image_{param_str}.png", src_path=kmeans_image_path,
-        )
-        if not args.save:
-            return
+    t_run = time.time()
+    if not no_cache and all(os.path.isfile(p) for p in cache_files):
+        logger.info("Cache hit -- loading index map and palette")
+        idx = np.array(Image.open(index_path)).astype(np.int32)
+        centers_rgb = np.load(palette_path)
+        quantized = centers_rgb[idx]
     else:
-        # 1. Felzenszwalb segmentation
+        cache = stage_cache if stage_cache is not None else {}
+        key_smooth = ("smoothed", float(smooth), int(spatial_radius), int(work_width))
+        key_palette = ("palette", key_smooth, int(color_count), bool(skin_boost), int(seed))
+        key_quant = ("quantized", key_palette)
+
         t0 = time.time()
-        slic_labeled_image = felzenszwalb_segment(
-            scale=scale,
-            image=image,
-            sigma=sigma * prezoom,
-            minsizefactor=minsizefactor,
-            prezoom=prezoom,
-        )
-        logger.info("Segmentation done (%.2fs)", time.time() - t0)
-
-        # 2. Per-segment average colour image
-        t0 = time.time()
-        simpler_image = fast_label_avg_image(slic_labeled_image, image)
-        logger.info("Averaged colour image done (%.2fs)", time.time() - t0)
-
-        if args.save:
-            imageio.imwrite(
-                os.path.join(debug_folder, f"simplified_image_raw_{param_str}.png"),
-                simpler_image,
-            )
-
-        # 3. KMeans colour reduction
-        t0 = time.time()
-        kmeans_image, reduced_colors, kmeans_labels = reduce_colors_kmeans(simpler_image, int(color_count))
-        imageio.imwrite(kmeans_image_path, kmeans_image)
-        logger.info("KMeans colour reduction done (%.2fs)", time.time() - t0)
-
-        # 4. Post-processing variants
-        t0 = time.time()
-
-        v0 = slic_labeled_image
-        v1 = fill_segmentation_holes(enforce_4_connectivity(v0.copy()))
-        v2 = fill_segmentation_holes(enforce_minimum_thickness(v0.copy(), args.min_thickness))
-        v3 = fill_segmentation_holes(enforce_minimum_thickness(v1.copy(), args.min_thickness))
-        v4 = fill_segmentation_holes(enforce_4_connectivity(v2.copy()))
-
-        slic_labeled_image = v4  # thickness -> 4-conn -> fill gives best results
-
-        for name, seg in [("v0_raw", v0), ("v1_4conn", v1), ("v2_thick", v2),
-                          ("v3_4conn_then_thick", v3), ("v4_thick_then_4conn", v4)]:
-            tmp_img, _, _ = reduce_colors_kmeans(fast_label_avg_image(seg, image), int(color_count))
-            imageio.imwrite(os.path.join(debug_folder, f"kmeans_{name}_{param_str}.png"), tmp_img)
-
-        logger.info("Post-processing done (%.2fs)", time.time() - t0)
-
-        _copy_to_compare_views(
-            base_outdir=outdir, prezoom=prezoom, scale=scale, sigma=sigma,
-            threshold=threshold, color_count=color_count, minsizefactor=minsizefactor,
-            filename=f"kmeans_image_{param_str}.png", src_path=kmeans_image_path,
-        )
-
-        if args.save:
-            np.save(slic_labeled_image_path, slic_labeled_image)
-            np.save(kmeans_centers_path, reduced_colors)
-            np.save(kmeans_labels_path, kmeans_labels)
+        smoothed = cache.get(key_smooth)
+        if smoothed is None:
+            smoothed = mean_shift_smooth(image, spatial_radius, smooth, work_width)
+            cache[key_smooth] = smoothed
+            logger.info("Smoothing done (%.2fs)  sp=%d sr=%s", time.time() - t0, spatial_radius, smooth)
         else:
-            return
+            logger.info("Smoothing reused from cache  sp=%d sr=%s", spatial_radius, smooth)
+        if debug:
+            _save_png(os.path.join(run_dir, f"smoothed_{param_str}.png"), smoothed)
 
-    # Palette + labeling (only reached when args.save is True)
-    unique_labels, counts = np.unique(kmeans_labels, return_counts=True)
-    color_percentages = [
-        {
-            "color_label": int(lbl),
-            "color_rgb": reduced_colors[lbl].astype(int).tolist(),
-            "count": int(cnt),
-            "percentage": float(cnt / kmeans_labels.size * 100),
-        }
-        for lbl, cnt in zip(unique_labels, counts)
-    ]
+        t0 = time.time()
+        palette = cache.get(key_palette)
+        if palette is None:
+            palette = fit_palette(smoothed, int(color_count), skin_boost=skin_boost, seed=seed)
+            cache[key_palette] = palette
+        centers_lab, centers_rgb = palette
+        idx = cache.get(key_quant)
+        if idx is None:
+            idx = quantize(smoothed, centers_lab)
+            cache[key_quant] = idx.astype(np.uint8)
+            logger.info("Palette + quantisation done (%.2fs)", time.time() - t0)
+        else:
+            idx = idx.astype(np.int32)
+            logger.info("Palette + quantisation reused from cache")
+        if debug:
+            _save_png(os.path.join(run_dir, f"quantized_raw_{param_str}.png"), centers_rgb[idx])
+
+        t0 = time.time()
+        idx = smooth_boundaries(idx, int(color_count), boundary_sigma)
+        idx = enforce_min_width(idx, int(min_width))
+        idx = absorb_small_regions(idx, centers_lab, int(min_area))
+        logger.info("Region cleanup done (%.2fs)", time.time() - t0)
+
+        quantized = centers_rgb[idx]
+        _save_png(quantized_path, quantized)
+        _save_png(index_path, idx.astype(np.uint8))
+        np.save(palette_path, centers_rgb)
+
+    comp, comp_color, areas = label_regions(idx)
+    n_regions = len(areas)
+    stats = {
+        "params": param_str,
+        "regions": int(n_regions),
+        "colors_used": int(len(np.unique(comp_color))),
+        "area_min": int(areas.min()),
+        "area_median": float(np.median(areas)),
+        "area_p10": float(np.percentile(areas, 10)),
+        "seconds": round(time.time() - t_run, 2),
+    }
+    logger.info("Regions: %d | smallest %d px | median %.0f px | colours used %d/%d",
+                n_regions, stats["area_min"], stats["area_median"], stats["colors_used"], color_count)
+
+    if not save:
+        with open(stats_path, "w") as f:
+            json.dump(stats, f, indent=2)
+        return stats
+
+    # ---- Full outputs: colour sheet, labeled rasters, SVGs --------------------
+    t0 = time.time()
+    percentages = np.bincount(idx.ravel(), minlength=int(color_count)) / idx.size * 100.0
+    create_color_palette(centers_rgb, percentages, run_dir, param_str)
+
+    geoms = analyze_regions(comp, n_regions)
+    numbers = comp_color + 1
+    logger.info("Region geometry done (%.2fs)", time.time() - t0)
 
     t0 = time.time()
-    create_color_palette(reduced_colors, color_percentages, debug_folder, param_str)
-    logger.info("Colour palette done (%.2fs)", time.time() - t0)
-
-    t0 = time.time()
-    slic_to_kmeans_dict, _ = map_kmeans_to_slic(slic_labeled_image, kmeans_labels)
-    slic_labeled_image = merge_segments_by_kmeans_adjacency(slic_labeled_image, slic_to_kmeans_dict)
-    logger.info("Segment merging done (%.2fs)", time.time() - t0)
-
-    t0 = time.time()
-    create_labeled_image(
-        kmeans_image,
-        slic_labeled_image,
-        kmeans_labels,
-        np.array([int(c) for c in args.border.split(",")], dtype=np.uint8),
-        debug_folder,
-        param_str,
-        scale_factor=args.label_scale_factor,
+    skipped = render_labeled_rasters(
+        quantized, geoms, numbers, border_color, run_dir, param_str, scale=label_scale_factor,
     )
-    logger.info("Labeled images done (%.2fs)", time.time() - t0)
+    h, w = idx.shape
+    write_svg(os.path.join(run_dir, f"pbn_outline_{param_str}.svg"), w, h, geoms, numbers,
+              border_rgb=border_color, print_width_cm=print_width_cm)
+    write_svg(os.path.join(run_dir, f"pbn_color_{param_str}.svg"), w, h, geoms, numbers,
+              fills_rgb=centers_rgb[comp_color], border_rgb=border_color, print_width_cm=print_width_cm)
+    logger.info("Labeled rasters + SVGs done (%.2fs)", time.time() - t0)
+
+    if skipped:
+        logger.warning("%d region(s) too narrow to receive a number (inscribed radius < 2 px); "
+                       "raise --min_width or --min_area to remove them", skipped)
+    stats["unlabeled_regions"] = int(skipped)
+    stats["seconds"] = round(time.time() - t_run, 2)
+    with open(stats_path, "w") as f:
+        json.dump(stats, f, indent=2)
+    return stats

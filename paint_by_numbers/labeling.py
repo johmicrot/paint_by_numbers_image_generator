@@ -1,118 +1,137 @@
-"""Draws numbered labels onto segmented output images."""
+"""Region geometry (outlines, number placement) and raster rendering.
+
+Numbers are placed at each region's pole of inaccessibility, the point
+farthest from any boundary, and sized by the radius of the circle that fits
+there. Outlines are traced once as simplified polygons and shared by the
+raster and SVG outputs so both show the same lines.
+"""
 
 import logging
-import math
 import os
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
-from skimage.measure import regionprops
-from skimage.segmentation import mark_boundaries
+from PIL import Image, ImageDraw
+from scipy import ndimage as ndi
+from skimage import measure
+
+from paint_by_numbers.utils import load_font
 
 logger = logging.getLogger(__name__)
 
-
-def _load_font(path, size):
-    try:
-        return ImageFont.truetype(path, size=size)
-    except IOError:
-        return ImageFont.load_default()
+MIN_FONT_PX = 5.0        # smallest number height, in native image pixels
+MAX_FONT_PX = 20.0
+MIN_LABEL_RADIUS = 2.0   # regions whose inscribed radius is below this get no number
+FONT_PER_RADIUS = 1.3    # font size = inscribed radius * this
 
 
-def _draw_labels_on_image(image, region_props, label_map, font_range):
-    draw = ImageDraw.Draw(image)
-    min_f, max_f = font_range
-    fonts = {}
-
-    for seg_id, lbl in label_map.items():
-        prop = region_props.get(seg_id)
-        if prop is None:
-            continue
-
-        y, x = prop.centroid
-        font_size = int(np.clip(math.sqrt(prop.area) * 0.45, min_f, max_f))
-
-        if font_size not in fonts:
-            fonts[font_size] = _load_font("DejaVuSans-Bold.ttf", font_size)
-
-        font = fonts[font_size]
-        text = str(lbl)
-        bbox = font.getbbox(text)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-
-        draw.text((x - tw // 2, y - th // 2), text, fill="black", font=font)
-
-    return image
+@dataclass
+class RegionGeometry:
+    """Outline polygons and number anchor for one region (native pixel coords)."""
+    outlines: list = field(default_factory=list)   # list of (n, 2) float32 xy arrays
+    pole: tuple = (0.0, 0.0)                        # (x, y)
+    radius: float = 0.0                             # inscribed circle radius
+    area: int = 0
 
 
-def create_labeled_image(
-    kmeans_image,
-    rag_label_image,
-    kmeans_labels,
-    border_color,
-    output_dir,
-    param_str,
-    scale_factor=1,
-    save_modifier="",
-):
-    """Create coloured and white labeled output images.
+def analyze_regions(comp: np.ndarray, n_regions: int, simplify_eps: float = 0.75) -> list:
+    """Trace outlines and find the pole of inaccessibility for every region.
 
     Parameters
     ----------
-    kmeans_image : (H, W, 3) uint8
-    rag_label_image : (H, W) int
-    kmeans_labels : flat int array
-    border_color : (3,) uint8
-    output_dir : str
-    param_str : str
-    scale_factor : float
-    save_modifier : str
+    comp         : (H, W) int32 region ids 0..n_regions-1
+    n_regions    : number of regions
+    simplify_eps : Douglas-Peucker tolerance in px for outline simplification
     """
-    logger.info("Labeling %s", param_str)
+    geoms = [RegionGeometry() for _ in range(n_regions)]
+    objs = ndi.find_objects(comp + 1, max_label=n_regions)
 
-    # Map RAG segment -> most common KMeans label
-    flat_rag = rag_label_image.ravel()
-    flat_km = kmeans_labels.ravel()
+    for rid, sl in enumerate(objs):
+        if sl is None:
+            continue
+        ys, xs = sl
+        mask = np.pad(comp[sl] == rid, 1)
+        g = geoms[rid]
+        g.area = int(mask.sum())
 
-    num_rag = int(flat_rag.max()) + 1
-    num_km = int(flat_km.max()) + 1
+        edt = ndi.distance_transform_edt(mask)
+        flat = int(edt.argmax())
+        py, px = divmod(flat, mask.shape[1])
+        g.radius = float(edt.flat[flat])
+        g.pole = (xs.start + px - 1 + 0.5, ys.start + py - 1 + 0.5)
 
-    combined = flat_rag.astype(np.int64) * num_km + flat_km
-    counts = np.bincount(combined, minlength=num_rag * num_km).reshape(num_rag, num_km)
-    modes = np.argmax(counts, axis=1)
+        # Iso-contours at 0.5 run exactly along pixel edges, so two adjacent
+        # regions trace the same line and the sheet shows one outline, not two.
+        for c in measure.find_contours(mask.astype(np.float32), 0.5):
+            pts = np.column_stack([c[:, 1], c[:, 0]]).astype(np.float32)   # (x, y)
+            if len(pts) >= 3:
+                approx = cv2.approxPolyDP(pts.reshape(-1, 1, 2), simplify_eps, True).reshape(-1, 2)
+                if len(approx) >= 3:
+                    pts = approx
+            if len(pts) < 2:
+                continue
+            pts[:, 0] += xs.start - 1 + 0.5
+            pts[:, 1] += ys.start - 1 + 0.5
+            g.outlines.append(pts)
 
-    label_map = {int(i): int(modes[i]) for i in np.unique(flat_rag)}
+    return geoms
 
-    # Resize
-    h, w = kmeans_image.shape[:2]
-    new_size = (int(w * scale_factor), int(h * scale_factor))
 
-    bg_color = Image.fromarray(kmeans_image).resize(new_size, Image.Resampling.LANCZOS)
-    rag_up = cv2.resize(rag_label_image, new_size, interpolation=cv2.INTER_NEAREST)
+def number_font_size(radius: float) -> float:
+    """Font size in native px for a region with inscribed radius *radius*."""
+    return float(np.clip(radius * FONT_PER_RADIUS, MIN_FONT_PX, MAX_FONT_PX))
 
-    # Region centroids
-    props = regionprops(rag_up + 1)
-    region_props = {p.label - 1: p for p in props}
 
-    # Boundaries
-    blank = np.ones((new_size[1], new_size[0], 3), dtype=np.float32)
-    boundaries = mark_boundaries(blank, rag_up, color=np.array(border_color) / 255.0)
-    boundaries = Image.fromarray((boundaries * 255).astype(np.uint8))
+def _draw_centered(draw: ImageDraw.ImageDraw, xy, text: str, font) -> None:
+    try:
+        draw.text(xy, text, fill="black", font=font, anchor="mm")
+    except (ValueError, TypeError):   # bitmap fallback font has no anchors
+        l, t, r, b = draw.textbbox((0, 0), text, font=font)
+        draw.text((xy[0] - (r - l) / 2, xy[1] - (b - t) / 2), text, fill="black", font=font)
 
-    font_range = (1 * scale_factor, 5 * scale_factor)
 
-    # Coloured version
-    colored = _draw_labels_on_image(bg_color.copy(), region_props, label_map, font_range)
-    colored = Image.blend(colored, boundaries, alpha=0.5)
+def render_labeled_rasters(
+    quantized_rgb: np.ndarray,
+    geoms: list,
+    numbers: np.ndarray,
+    border_color,
+    output_dir: str,
+    param_str: str,
+    scale: float = 2.0,
+) -> int:
+    """Write labeled_{param}.png (colour fill) and labeled_outline_{param}.png (white).
 
-    # White version
-    white = Image.new("RGB", new_size, "white")
-    white = _draw_labels_on_image(white, region_props, label_map, font_range)
-    white = Image.blend(white, boundaries, alpha=0.5)
+    Returns the number of regions too small to receive a number.
+    """
+    h, w = quantized_rgb.shape[:2]
+    size = (int(round(w * scale)), int(round(h * scale)))
+    border = tuple(int(c) for c in border_color)
+    line_w = max(1, int(round(scale)))
+
+    colored = Image.fromarray(quantized_rgb).resize(size, Image.Resampling.NEAREST)
+    white = Image.new("RGB", size, "white")
+
+    fonts = {}
+    skipped = 0
+    for img in (colored, white):
+        draw = ImageDraw.Draw(img)
+        for g in geoms:
+            for pts in g.outlines:
+                xy = [(float(x) * scale, float(y) * scale) for x, y in pts]
+                xy.append(xy[0])
+                draw.line(xy, fill=border, width=line_w, joint="curve")
+        skipped = 0
+        for g, n in zip(geoms, numbers):
+            if g.radius < MIN_LABEL_RADIUS:
+                skipped += 1
+                continue
+            fs = int(round(number_font_size(g.radius) * scale))
+            if fs not in fonts:
+                fonts[fs] = load_font(fs)
+            _draw_centered(draw, (g.pole[0] * scale, g.pole[1] * scale), str(int(n)), fonts[fs])
 
     os.makedirs(output_dir, exist_ok=True)
-    colored.save(os.path.join(output_dir, f"labeled_image_{param_str}{save_modifier}.png"))
-    white.save(os.path.join(output_dir, f"labeled_image_no_color_{param_str}{save_modifier}.png"))
-
-    logger.info("Labeled images saved")
+    colored.save(os.path.join(output_dir, f"labeled_{param_str}.png"))
+    white.save(os.path.join(output_dir, f"labeled_outline_{param_str}.png"))
+    return skipped

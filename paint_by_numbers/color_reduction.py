@@ -1,33 +1,20 @@
-"""KMeans-based colour palette reduction.
+"""Palette fitting (KMeans in CIELAB) and per-pixel quantisation.
 
-Reduces an RGB image to *color_count* representative colours using
-MiniBatchKMeans in LAB colour space. Light skin tones are over-sampled
-during training so they receive dedicated cluster centres.
+The palette is sorted from darkest to lightest so that paint numbers follow a
+sensible order on the colour sheet. An optional skin boost oversamples light
+skin tones and seeds the palette with skin anchors, for portraits where the
+face deserves more of the colour budget than its pixel count would earn it.
 """
 
 import logging
 
 import numpy as np
-from sklearn.cluster import MiniBatchKMeans, kmeans_plusplus
 from skimage import color
+from sklearn.cluster import KMeans, kmeans_plusplus
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Skin-tone helpers
-# ---------------------------------------------------------------------------
-
-def _get_light_skin_mask(image: np.ndarray) -> np.ndarray:
-    """Boolean mask of pixels that look like light/fair skin tones."""
-    hsv = color.rgb2hsv(image)
-    return (
-        (hsv[..., 0] <= 0.12) &
-        (hsv[..., 1] >= 0.08) & (hsv[..., 1] <= 0.45) &
-        (hsv[..., 2] >= 0.4)
-    )
-
-
-# LAB anchor centres that bias the palette toward common skin tones
+# LAB anchor centres that bias the palette toward common light skin tones
 _SKIN_ANCHORS_LAB = np.array([
     [80, 15, 15],   # light warm pink
     [75, 10, 20],   # peach
@@ -35,70 +22,83 @@ _SKIN_ANCHORS_LAB = np.array([
 ], dtype=np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
+def _light_skin_mask(image: np.ndarray) -> np.ndarray:
+    """Boolean mask of pixels that look like light/fair skin tones."""
+    hsv = color.rgb2hsv(image)
+    return (
+        (hsv[..., 0] <= 0.12)
+        & (hsv[..., 1] >= 0.08) & (hsv[..., 1] <= 0.45)
+        & (hsv[..., 2] >= 0.4)
+    )
 
-def reduce_colors_kmeans(image: np.ndarray, color_count: int):
-    """Quantise *image* to *color_count* colours using MiniBatchKMeans in LAB space.
 
-    Skin tones are oversampled 6x in the training data and seeded via
-    fixed LAB anchor centres so that light skin always gets dedicated clusters.
+def rgb_to_lab_pixels(image: np.ndarray) -> np.ndarray:
+    """(H, W, 3) uint8 RGB -> (H*W, 3) float32 CIELAB."""
+    return color.rgb2lab(image).reshape(-1, 3).astype(np.float32)
 
-    Parameters
-    ----------
-    image       : (H, W, 3) uint8 RGB array
-    color_count : number of output colours
+
+def lab_to_rgb_uint8(centers_lab: np.ndarray) -> np.ndarray:
+    """(K, 3) CIELAB -> (K, 3) uint8 RGB."""
+    rgb = color.lab2rgb(centers_lab.reshape(1, -1, 3)).reshape(-1, 3) * 255
+    return np.clip(np.round(rgb), 0, 255).astype(np.uint8)
+
+
+def fit_palette(
+    image: np.ndarray,
+    color_count: int,
+    *,
+    skin_boost: bool = False,
+    max_samples: int = 150_000,
+    seed: int = 0,
+):
+    """Fit a *color_count*-entry palette to *image* with KMeans in CIELAB.
 
     Returns
     -------
-    kmeans_image  : (H, W, 3) uint8 -- image recoloured with cluster centres
-    centers_rgb   : (color_count, 3) uint8 -- palette colours
-    kmeans_labels : (H * W,) int64 -- per-pixel cluster index
+    centers_lab : (K, 3) float32, sorted by lightness (dark -> light)
+    centers_rgb : (K, 3) uint8
     """
-    lab_image = color.rgb2lab(image)
-    all_pixels = lab_image.reshape(-1, 3)
+    lab = rgb_to_lab_pixels(image)
+    rng = np.random.default_rng(seed)
+    n = lab.shape[0]
+    sample = lab[rng.choice(n, min(max_samples, n), replace=False)]
 
-    # Training set: random subsample + oversampled skin pixels
-    max_samples = 150_000
-    n = all_pixels.shape[0]
-    rng_idx = np.random.choice(n, min(max_samples, n), replace=False)
-    training = all_pixels[rng_idx]
-
-    skin_pixels = all_pixels[_get_light_skin_mask(image).ravel()]
-    if skin_pixels.shape[0] > 0:
-        cap = min(20_000, skin_pixels.shape[0])
-        skin_sample = skin_pixels[np.random.choice(skin_pixels.shape[0], cap, replace=False)]
-        training = np.vstack([training] + [skin_sample] * 6)
-
-    # Initial cluster centres: skin anchors + kmeans++ for the rest
-    n_anchors = min(len(_SKIN_ANCHORS_LAB), color_count)
-    anchors = _SKIN_ANCHORS_LAB[:n_anchors]
-
-    if color_count > n_anchors:
-        extra, _ = kmeans_plusplus(
-            training.astype(np.float32),
-            n_clusters=color_count - n_anchors,
-            random_state=42,
-        )
-        init_centers = np.vstack([anchors, extra]).astype(np.float32)
+    if skin_boost:
+        skin = lab[_light_skin_mask(image).ravel()]
+        if skin.shape[0]:
+            cap = min(20_000, skin.shape[0])
+            skin_sample = skin[rng.choice(skin.shape[0], cap, replace=False)]
+            sample = np.vstack([sample] + [skin_sample] * 6)
+            logger.info("Skin boost: %d skin pixels oversampled 6x", cap)
+        n_anchor = min(len(_SKIN_ANCHORS_LAB), color_count)
+        init = _SKIN_ANCHORS_LAB[:n_anchor]
+        if color_count > n_anchor:
+            extra, _ = kmeans_plusplus(sample, n_clusters=color_count - n_anchor, random_state=seed)
+            init = np.vstack([init, extra])
+        kmeans = KMeans(n_clusters=color_count, init=init.astype(np.float32), n_init=1, random_state=seed)
     else:
-        init_centers = anchors.astype(np.float32)
+        kmeans = KMeans(n_clusters=color_count, n_init=3, random_state=seed)
 
-    kmeans = MiniBatchKMeans(
-        n_clusters=color_count,
-        init=init_centers,
-        n_init=1,
-        batch_size=2048,
-        random_state=42,
-    )
-    kmeans.fit(training.astype(np.float32))
+    kmeans.fit(sample)
+    centers = kmeans.cluster_centers_.astype(np.float32)
+    centers = centers[np.argsort(centers[:, 0])]
+    return centers, lab_to_rgb_uint8(centers)
 
-    kmeans_labels = kmeans.predict(all_pixels.astype(np.float32)).astype(np.int64)
-    centers_rgb = (
-        color.lab2rgb(kmeans.cluster_centers_.reshape(1, -1, 3)).reshape(-1, 3) * 255
-    )
-    centers_rgb = np.clip(centers_rgb, 0, 255).astype(np.uint8)
 
-    kmeans_image = centers_rgb[kmeans_labels].reshape(image.shape)
-    return kmeans_image, centers_rgb, kmeans_labels
+def quantize(image: np.ndarray, centers_lab: np.ndarray, chunk: int = 500_000) -> np.ndarray:
+    """Assign every pixel of *image* to its nearest palette entry in CIELAB.
+
+    Returns
+    -------
+    (H, W) int32 palette index map
+    """
+    lab = rgb_to_lab_pixels(image)
+    centers = centers_lab.astype(np.float32)
+    c_sq = (centers ** 2).sum(axis=1)
+    idx = np.empty(lab.shape[0], dtype=np.int32)
+    for start in range(0, lab.shape[0], chunk):
+        block = lab[start:start + chunk]
+        # |x - c|^2 = |x|^2 - 2 x.c + |c|^2 ; |x|^2 is constant per row so drop it
+        dist = c_sq[None, :] - 2.0 * (block @ centers.T)
+        idx[start:start + chunk] = dist.argmin(axis=1)
+    return idx.reshape(image.shape[:2])

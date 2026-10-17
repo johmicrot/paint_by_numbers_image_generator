@@ -1,99 +1,66 @@
-"""Generates a colour-palette PNG and CSV with percentage bars."""
+"""Generates the colour-sheet PNG and CSV: one row per paint number."""
 
 import csv
 import logging
 import os
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
+
+from paint_by_numbers.utils import load_font
 
 logger = logging.getLogger(__name__)
 
 
-def create_color_palette(centers, color_percentages, output_dir, param_str):
-    """Create a colour palette image with percentage bars and save colour info to CSV.
+def create_color_palette(centers_rgb, percentages, output_dir, param_str):
+    """Write palette_{param}.png and palette_{param}.csv.
 
     Parameters
     ----------
-    centers : (N, 3) uint8 array -- RGB palette colours
-    color_percentages : list of dict with keys 'percentage', etc.
-    output_dir : str -- directory to write outputs into
-    param_str : str -- parameter string for naming output files
+    centers_rgb : (K, 3) uint8 -- palette colours; row i is paint number i+1
+    percentages : (K,) floats -- share of the image covered by each colour
+    output_dir  : str
+    param_str   : str
     """
     palette_width = 900
-    color_block_size = 50
+    block = 50
     spacing = 20
-    font_size = 14
+    bar_x0 = spacing + block + spacing + 300
     bar_max_width = 400
     bar_height = 30
-    text_spacing = 5
-    percentage_offset = 10
 
-    num_colors = len(centers)
-    palette_height = num_colors * (color_block_size + spacing) + spacing
+    num_colors = len(centers_rgb)
+    palette_height = num_colors * (block + spacing) + spacing
+    img = Image.new("RGB", (palette_width, palette_height), "white")
+    draw = ImageDraw.Draw(img)
+    font = load_font(16)
+    small = load_font(13)
 
-    palette_image = Image.new("RGB", (palette_width, palette_height), "white")
-    draw = ImageDraw.Draw(palette_image)
+    png_path = os.path.join(output_dir, f"palette_{param_str}.png")
+    csv_path = os.path.join(output_dir, f"palette_{param_str}.csv")
 
-    try:
-        font = ImageFont.truetype("arial.ttf", font_size)
-    except IOError:
-        font = ImageFont.load_default()
-
-    palette_image_path = os.path.join(output_dir, f"color_palette_{param_str}.png")
-    csv_file_path = os.path.join(output_dir, f"color_palette_{param_str}.csv")
-
-    with open(csv_file_path, "w", newline="") as csvfile:
-        fieldnames = ["Color Number", "RGB", "Hex", "HTML", "Percentage"]
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+    with open(csv_path, "w", newline="") as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=["Number", "R", "G", "B", "Hex", "Percentage"])
         writer.writeheader()
 
-        for i, (center, cp) in enumerate(zip(centers, color_percentages)):
-            y0 = spacing + i * (color_block_size + spacing)
-            y1 = y0 + color_block_size
-
-            shape = [(spacing, y0), (spacing + color_block_size, y1)]
+        for i, (center, pct) in enumerate(zip(centers_rgb, percentages)):
             rgb = tuple(int(c) for c in center)
-            draw.rectangle(shape, fill=rgb)
-
             hex_value = "#{:02X}{:02X}{:02X}".format(*rgb)
-            percentage = cp["percentage"]
+            y0 = spacing + i * (block + spacing)
 
-            writer.writerow({
-                "Color Number": i + 1,
-                "RGB": rgb,
-                "Hex": hex_value,
-                "HTML": hex_value,
-                "Percentage": f"{percentage:.2f}%",
-            })
+            draw.rectangle([(spacing, y0), (spacing + block, y0 + block)], fill=rgb, outline="black")
+            tx = spacing + block + spacing
+            draw.text((tx, y0), f"#{i + 1}", fill="black", font=font)
+            draw.text((tx, y0 + 22), f"RGB {rgb}   {hex_value}", fill="black", font=small)
 
-            text_position = (spacing + color_block_size + spacing, y0 + text_spacing)
-            draw.text(text_position, f"#{i + 1}", fill="black", font=font)
-
-            rgb_text_position = (spacing + color_block_size + spacing, y0 + text_spacing + 20)
-            draw.text(rgb_text_position, f"RGB: {rgb}", fill="black", font=font)
-
-            hex_text_position = (spacing + color_block_size + spacing, y0 + text_spacing + 40)
-            draw.text(hex_text_position, f"Hex: {hex_value}", fill="black", font=font)
-
-            bar_x0 = spacing + color_block_size + spacing + 300
-            bar_y0 = y0 + (color_block_size - bar_height) // 2
-            bar_x1 = bar_x0 + (percentage / 100) * bar_max_width
+            bar_y0 = y0 + (block - bar_height) // 2
+            bar_x1 = bar_x0 + (pct / 100.0) * bar_max_width
             draw.rectangle([(bar_x0, bar_y0), (bar_x1, bar_y0 + bar_height)], fill=rgb)
+            draw.rectangle([(bar_x0, bar_y0), (bar_x0 + bar_max_width, bar_y0 + bar_height)],
+                           outline="black", width=2)
+            draw.text((bar_x0 + bar_max_width + 10, bar_y0 + 6), f"{pct:.2f}%", fill="black", font=small)
 
-            bar_border_shape = [
-                (bar_x0, bar_y0),
-                (bar_x0 + bar_max_width, bar_y0 + bar_height),
-            ]
-            draw.rectangle(bar_border_shape, outline="black", width=2)
+            writer.writerow({"Number": i + 1, "R": rgb[0], "G": rgb[1], "B": rgb[2],
+                             "Hex": hex_value, "Percentage": f"{pct:.2f}"})
 
-            percentage_text = f"{percentage:.2f}%"
-            bbox = draw.textbbox((0, 0), percentage_text, font=font)
-            text_width = bbox[2] - bbox[0]
-            text_height = bbox[3] - bbox[1]
-
-            text_x = bar_x1 + percentage_offset
-            text_y = bar_y0 + (bar_height - text_height) // 2
-            draw.text((text_x, text_y), percentage_text, fill="black", font=font)
-
-    palette_image.save(palette_image_path)
-    logger.info("Palette saved: %s", palette_image_path)
+    img.save(png_path)
+    logger.info("Palette saved: %s", png_path)

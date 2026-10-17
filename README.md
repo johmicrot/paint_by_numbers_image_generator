@@ -1,6 +1,6 @@
 # Paint-by-Numbers Generator
 
-Converts a photo into a numbered, segmented paint-by-numbers image ready for printing.
+Converts a photo into a numbered, outlined paint-by-numbers sheet (PNG and SVG), plus a colour sheet listing every paint number.
 
 ---
 
@@ -28,22 +28,35 @@ python -m paint_by_numbers --input images/my_photo.jpg --save
 paint-by-numbers --input images/my_photo.jpg --save
 ```
 
+Outputs land in `results/GS1/runs/<params>/`.
+
+---
+
+## How it works
+
+1. **Edge-preserving smoothing** (mean shift). Flattens texture, noise and JPEG block artefacts into locally constant patches while keeping real edges. This is what stops region boundaries from following noise. Big photos are smoothed at `--work_width` and upsampled, so this step takes a few seconds regardless of input size.
+2. **Palette fit + quantisation.** KMeans in CIELAB on the smoothed image; every pixel is assigned its nearest palette colour. The palette is sorted dark to light.
+3. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width` are reassigned, and every region smaller than `--min_area` is merged into the adjacent region with the closest colour. Every remaining region is big enough to paint.
+4. **Sheet generation** (with `--save`). Each region's outline is traced as a simplified polygon, its number is placed at the point farthest from any edge and sized to fit, and the result is written as labeled PNGs and SVGs.
+
+Numbers on the sheet match the colour sheet: region number *n* is palette row *n*.
+
 ---
 
 ## Project Structure
 
 ```
 paint_by_numbers/           # Core Python package
-├── __init__.py
 ├── __main__.py             # python -m paint_by_numbers
 ├── cli.py                  # CLI argument parsing and grid-search loop
 ├── pipeline.py             # Single-config pipeline orchestration
-├── segmentation.py         # Felzenszwalb segmentation + merging
-├── color_reduction.py      # KMeans colour quantisation (skin-tone aware)
-├── postprocessing.py       # Morphology: connectivity, thickness, hole fill
-├── labeling.py             # Draws numbered labels onto output images
-├── palette.py              # Colour palette PNG + CSV generation
-├── utils.py                # Timer, formatting, colour averaging helpers
+├── smoothing.py            # Mean-shift edge-preserving smoothing
+├── color_reduction.py      # KMeans palette fit (optional skin boost) + quantisation
+├── regions.py              # Boundary smoothing, min width, small-region absorption
+├── labeling.py             # Outline tracing, number placement, labeled PNGs
+├── svg_export.py           # Outline / colour SVG sheets
+├── palette.py              # Colour sheet PNG + CSV
+├── utils.py                # Timer, formatting, font loading
 tools/                      # Standalone CLI scripts
 ├── divider.py              # Split output into A4 printable pages
 ├── square_drawer.py        # 1cm grid overlay for 70x100cm canvas
@@ -56,44 +69,65 @@ tools/                      # Standalone CLI scripts
 
 ### `python -m paint_by_numbers`
 
-All list parameters accept one or more space-separated values; every combination is run.
+Grid parameters accept one or more space-separated values; every combination is run.
 
-| Parameter | Default | Description |
+| Parameter | Default | Grid | Description |
+|---|---|---|---|
+| `--input` | `images/crete.jpg` | | Path to the source image. |
+| `--outdir` | `results/GS1` | | Output folder. Each run goes in `<outdir>/runs/<params>/`. |
+| `--colors` | `50` | yes | Number of palette colours (2 to 255). |
+| `--smooth` | `22` | yes | Mean-shift colour radius. Higher merges more texture into flat patches; `0` disables smoothing. Try 10 to 40. |
+| `--min_area` | `150` | yes | Minimum region area in pixels. Smaller regions are merged into their closest-coloured neighbour. |
+| `--boundary_sigma` | `1.5` | yes | Blur radius (px) used to round off region edges. `0` disables. |
+| `--min_width` | `3` | yes | Minimum region width in pixels. Narrower parts are reassigned to the nearest neighbour. |
+| `--spatial_radius` | auto (1% of working width) | | Mean-shift spatial window in px. Larger is flatter and slower. |
+| `--work_width` | `1400` | | Smoothing runs at this width when the photo is wider, then the flat result is upsampled. Keeps run time bounded on big photos. `0` forces full resolution. |
+| `--skin-boost` | off | | Oversample light skin tones and seed skin colours into the palette. Use for portraits. |
+| `--label_scale_factor` | `2` | | Upscale factor for the labeled PNGs. |
+| `--border` | `50,50,50` | | RGB outline colour. |
+| `--print_width_cm` | `70` | | Physical width written into the SVGs so they print to size. `0` to omit. |
+| `--seed` | `0` | | Random seed for palette fitting. Same seed, same palette. |
+| `--save` | off | | Write the colour sheet, labeled PNGs and SVGs. Without it only the quantised preview is written. |
+| `--debug` | off | | Verbose logging plus the smoothed and pre-cleanup images. |
+| `--no-cache` | off | | Recompute even if this configuration's results already exist. |
+| `--grid-crop` | off | | Process only the centre of the image, preserving aspect ratio. `0.25` keeps the centre 25% of the area. |
+| `--preview` | off | | Process a small square crop at a chosen point. |
+| `--preview_crop` | `0.2` | | Fraction of image area kept by `--preview`. |
+| `--preview_center` | `0.5,0.33` | | Centre of the preview crop as `X,Y` fractions. |
+
+### Output files (per run)
+
+| File | When | Contents |
 |---|---|---|
-| `--input` | `images/input.jpg` | Path to the source image. |
-| `--outdir` | `results/GS1-zoom-{current_zoom}` | Output folder template. |
-| `--prezoom` | `3` | Pre-zoom factor(s). |
-| `--scale` | `5` | Felzenszwalb `scale` parameter(s). Higher = larger, fewer segments. |
-| `--sigma_values` | `0 1 2` | Gaussian blur sigma(s) before segmentation. |
-| `--threshold` | `1 10` | RAG merge threshold(s). |
-| `--min_size_factor` | `0.000001 10 100` | Minimum segment size (fraction or absolute). |
-| `--colors` | `50` | Number of palette colours (KMeans clusters). |
-| `--min_thickness` | `3` | Minimum segment width in pixels. |
-| `--border` | `50,50,50` | RGB boundary colour between segments. |
-| `--label_scale_factor` | `2` | Upscale factor for labeled output. |
-| `--save` | off | Save all intermediate files (palette, labels, .npy). |
-| `--debug` | off | Enable verbose debug logging. |
-| `--preview` | off | Crop a small region before processing for fast parameter tuning. |
-| `--preview_crop` | `0.2` | Fraction of image area to keep in preview mode (0.2 = 20%). |
-| `--preview_center` | `0.5,0.33` | Center of preview crop as `X,Y` fractions. Default is center of top third. |
+| `quantized_<params>.png` | always | Final flat-colour image. This is what the explorer shows. |
+| `index_<params>.png`, `palette_<params>.npy` | always | Cache: 8-bit palette index map and palette colours. |
+| `stats_<params>.json` | always | Region count, smallest and median region area, run time. |
+| `labeled_<params>.png` | `--save` | Colour fill, outlines and numbers. |
+| `labeled_outline_<params>.png` | `--save` | White background, outlines and numbers. The printable sheet. |
+| `pbn_outline_<params>.svg`, `pbn_color_<params>.svg` | `--save` | Same two sheets as vector graphics. Print at any size. |
+| `palette_<params>.png`, `palette_<params>.csv` | `--save` | Colour sheet with RGB, hex and coverage per number. |
 
-### Preview Mode
+### Tuning guide
 
-Use `--preview` to run the full pipeline on a small crop instead of the whole image. Great for quickly dialling in parameters before committing to a full run.
+- **Too many small fiddly regions**: raise `--smooth` first, then `--min_area`.
+- **Real edges are disappearing** (a jawline merges into the background): lower `--smooth`, or lower `--spatial_radius`.
+- **Edges look jagged**: raise `--boundary_sigma`. Lower it if fine detail is being rounded away.
+- **Regions with no number**: they are too narrow for a digit. Raise `--min_width` or `--min_area`.
+- **A face is getting too few colours**: add `--skin-boost`.
+- **Palette banding in gradients** (sky split into a few flat bands): this is inherent to a fixed palette; more `--colors` makes the bands finer.
+
+### Fast parameter search
 
 ```bash
-# Default: 20% area, centered on top-third (faces are usually there)
-python -m paint_by_numbers --input photo.jpg --preview
+# 12 configurations on the centre quarter of the image, a couple of seconds each
+python -m paint_by_numbers --input photo.jpg --grid-crop 0.25 \
+    --colors 30 50 --smooth 15 22 30 --min_area 100 150
 
-# Larger crop, custom center point
-python -m paint_by_numbers --input photo.jpg --preview --preview_crop 0.4 --preview_center 0.6,0.25
+# Same idea but around a specific point (faces are usually in the top third)
+python -m paint_by_numbers --input photo.jpg --preview --preview_crop 0.3 --preview_center 0.5,0.3
 ```
 
-### `tools/divider.py` (standalone)
-
-```bash
-python tools/divider.py -i result.png -o output/pbn_print.png --overlap_mm 5 --border_px 50
-```
+The grid search ends with a table of region counts per configuration, written to `<outdir>/grid_summary.csv`, and the Streamlit explorer shows the same numbers under each image. Runs that share a `--smooth` value reuse the smoothed image, and runs that also share `--colors` reuse the palette, so varying the cleanup parameters is cheap.
 
 ### `tools/explore_gridsearch.py`
 
@@ -101,12 +135,17 @@ python tools/divider.py -i result.png -o output/pbn_print.png --overlap_mm 5 --b
 streamlit run tools/explore_gridsearch.py
 ```
 
+### `tools/divider.py` (standalone)
+
+```bash
+python tools/divider.py -i results/GS1/runs/<params>/labeled_outline_<params>.png -o output/pbn_print.png --overlap_mm 5 --border_px 50
+```
+
 ---
 
 ## Typical Workflow
 
-1. **Preview** -- Run with `--preview` to quickly test parameters on a small crop.
-2. **Grid search** -- Run without `--preview` on the full image with your best parameter ranges.
-3. **Browse results** -- Use the Streamlit explorer to compare outputs.
-4. **Full save** -- Re-run with `--save` for your chosen parameters.
-5. **Print prep** -- Run `tools/divider.py` to split into A4 pages.
+1. **Fast grid search** -- Run with `--grid-crop 0.25` and a few values per parameter.
+2. **Browse results** -- Use the Streamlit explorer to compare outputs and region counts.
+3. **Full run** -- Re-run the chosen parameters on the full image with `--save`.
+4. **Print** -- Print the SVG at canvas size, or run `tools/divider.py` on the outline PNG to split it into A4 pages.

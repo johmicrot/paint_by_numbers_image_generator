@@ -3,7 +3,6 @@ scipy
 scikit-image
 scikit-learn
 Pillow
-imageio
 opencv-python
 
 # Optional: for explore_gridsearch.py and square_drawer.py
