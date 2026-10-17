@@ -37,6 +37,11 @@ def rgb_to_lab_pixels(image: np.ndarray) -> np.ndarray:
     return color.rgb2lab(image).reshape(-1, 3).astype(np.float32)
 
 
+def rgb_uint8_to_lab(centers_rgb: np.ndarray) -> np.ndarray:
+    """(K, 3) uint8 RGB -> (K, 3) float32 CIELAB."""
+    return color.rgb2lab(centers_rgb.reshape(1, -1, 3) / 255.0).reshape(-1, 3).astype(np.float32)
+
+
 def lab_to_rgb_uint8(centers_lab: np.ndarray) -> np.ndarray:
     """(K, 3) CIELAB -> (K, 3) uint8 RGB."""
     rgb = color.lab2rgb(centers_lab.reshape(1, -1, 3)).reshape(-1, 3) * 255

@@ -187,10 +187,11 @@ def main():
     elapsed = time.time() - t_start
     logger.info("Grid search complete: %d configuration(s) in %.1fs -> %s", total, elapsed, args.outdir)
     if total > 1:
-        logger.info("%-40s %8s %10s %12s %8s", "params", "regions", "min area", "median area", "secs")
+        logger.info("%-40s %8s %10s %12s %8s %8s", "params", "regions", "min area", "median area", "dE mean", "secs")
         for s in results:
-            logger.info("%-40s %8d %10d %12.0f %8.1f",
-                        s["params"], s["regions"], s["area_min"], s["area_median"], s["seconds"])
+            logger.info("%-40s %8d %10d %12.0f %8.1f %8.1f",
+                        s["params"], s["regions"], s["area_min"], s["area_median"],
+                        s["delta_e_mean"], s["seconds"])
         summary_path = os.path.join(args.outdir, "grid_summary.csv")
         with open(summary_path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(results[0].keys()))

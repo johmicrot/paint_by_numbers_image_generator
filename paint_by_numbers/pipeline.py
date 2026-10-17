@@ -14,7 +14,8 @@ import time
 import numpy as np
 from PIL import Image
 
-from paint_by_numbers.color_reduction import fit_palette, quantize
+from paint_by_numbers.color_reduction import fit_palette, quantize, rgb_uint8_to_lab
+from paint_by_numbers.fidelity import delta_e_map, fidelity_stats, render_heatmap
 from paint_by_numbers.labeling import analyze_regions, render_labeled_rasters
 from paint_by_numbers.palette import create_color_palette
 from paint_by_numbers.regions import (
@@ -85,6 +86,7 @@ def run_single_config(
     index_path = os.path.join(run_dir, f"index_{param_str}.png")
     palette_path = os.path.join(run_dir, f"palette_{param_str}.npy")
     stats_path = os.path.join(run_dir, f"stats_{param_str}.json")
+    heatmap_path = os.path.join(run_dir, f"fidelity_{param_str}.png")
     cache_files = [quantized_path, index_path, palette_path]
 
     t_run = time.time()
@@ -92,6 +94,7 @@ def run_single_config(
         logger.info("Cache hit -- loading index map and palette")
         idx = np.array(Image.open(index_path)).astype(np.int32)
         centers_rgb = np.load(palette_path)
+        centers_lab = rgb_uint8_to_lab(centers_rgb)
         quantized = centers_rgb[idx]
     else:
         cache = stage_cache if stage_cache is not None else {}
@@ -147,11 +150,18 @@ def run_single_config(
         "area_min": int(areas.min()),
         "area_median": float(np.median(areas)),
         "area_p10": float(np.percentile(areas, 10)),
-        "seconds": round(time.time() - t_run, 2),
     }
-    logger.info("Regions: %d | smallest %d px | median %.0f px | colours used %d/%d",
-                n_regions, stats["area_min"], stats["area_median"], stats["colors_used"], color_count)
+    t0 = time.time()
+    de = delta_e_map(image, centers_lab, idx)
+    stats.update(fidelity_stats(de))
+    render_heatmap(de, heatmap_path)
+    del de
+    logger.info("Fidelity done (%.2fs)", time.time() - t0)
+    logger.info("Regions: %d | smallest %d px | median %.0f px | colours used %d/%d | delta E mean %.1f p95 %.1f",
+                n_regions, stats["area_min"], stats["area_median"], stats["colors_used"], color_count,
+                stats["delta_e_mean"], stats["delta_e_p95"])
 
+    stats["seconds"] = round(time.time() - t_run, 2)
     if not save:
         with open(stats_path, "w") as f:
             json.dump(stats, f, indent=2)

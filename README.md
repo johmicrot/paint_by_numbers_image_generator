@@ -56,6 +56,7 @@ paint_by_numbers/           # Core Python package
 ├── labeling.py             # Outline tracing, number placement, labeled PNGs
 ├── svg_export.py           # Outline / colour SVG sheets
 ├── palette.py              # Colour sheet PNG + CSV
+├── fidelity.py             # Colour error score + heatmap versus the photo
 ├── utils.py                # Timer, formatting, font loading
 tools/                      # Standalone CLI scripts
 ├── divider.py              # Split output into A4 printable pages
@@ -101,11 +102,16 @@ Grid parameters accept one or more space-separated values; every combination is 
 |---|---|---|
 | `quantized_<params>.png` | always | Final flat-colour image. This is what the explorer shows. |
 | `index_<params>.png`, `palette_<params>.npy` | always | Cache: 8-bit palette index map and palette colours. |
-| `stats_<params>.json` | always | Region count, smallest and median region area, run time. |
+| `stats_<params>.json` | always | Region count, smallest and median region area, colour error (mean, 95th percentile, max delta E), run time. |
+| `fidelity_<params>.png` | always | Heatmap of colour error versus the photo on a fixed 0 to 25 delta E scale, so runs compare directly. |
 | `labeled_<params>.png` | `--save` | Colour fill, outlines and numbers. |
 | `labeled_outline_<params>.png` | `--save` | White background, outlines and numbers. The printable sheet. |
 | `pbn_outline_<params>.svg`, `pbn_color_<params>.svg` | `--save` | Same two sheets as vector graphics. Print at any size. |
 | `palette_<params>.png`, `palette_<params>.csv` | `--save` | Colour sheet with RGB, hex and coverage per number. |
+
+### Reading the fidelity score
+
+Delta E is the perceptual colour difference between a pixel in the photo and the palette colour it was given. Around 2 is the smallest difference an eye can see; a mean of 5 to 8 is typical for a 40 to 60 colour palette. The heatmap shows where the error is: stripes across a sky mean banding, a bright face means the palette spent its colours elsewhere, and a uniformly dim map means the palette is doing its job. Use it with the region count: fewer regions at the same delta E is a better configuration.
 
 ### Tuning guide
 
@@ -114,7 +120,7 @@ Grid parameters accept one or more space-separated values; every combination is 
 - **Edges look jagged**: raise `--boundary_sigma`. Lower it if fine detail is being rounded away.
 - **Regions with no number**: they are too narrow for a digit. Raise `--min_width` or `--min_area`.
 - **A face is getting too few colours**: add `--skin-boost`.
-- **Palette banding in gradients** (sky split into a few flat bands): this is inherent to a fixed palette; more `--colors` makes the bands finer.
+- **Palette banding in gradients** (sky split into a few flat bands, bright stripes in the heatmap): this is inherent to a fixed palette; more `--colors` makes the bands finer.
 
 ### Fast parameter search
 

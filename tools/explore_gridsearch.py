@@ -64,6 +64,8 @@ def load_data(directory):
                     s = json.load(fh)
                 row["Regions"] = s.get("regions")
                 row["MedianArea"] = s.get("area_median")
+                row["DeltaE"] = s.get("delta_e_mean")
+                row["DeltaE95"] = s.get("delta_e_p95")
                 row["Seconds"] = s.get("seconds")
             except (OSError, ValueError):
                 pass
@@ -126,6 +128,8 @@ else:
             )
             if "Regions" in row and pd.notna(row.get("Regions")):
                 caption += f"  \n**Regions** {int(row['Regions'])} | **Median area** {row.get('MedianArea'):.0f} px"
+                if pd.notna(row.get("DeltaE")):
+                    caption += f" | **dE** {row['DeltaE']:.1f}"
             st.markdown(caption)
             st.text(row["params"])
 
@@ -154,6 +158,7 @@ outline_png = _output("labeled_outline")
 colored_png = _output("labeled")
 palette_png = _output("palette")
 palette_csv = _output("palette", "csv")
+fidelity_png = _output("fidelity")
 svg_outline = _output("pbn_outline", "svg")
 svg_color = _output("pbn_color", "svg")
 
@@ -162,9 +167,12 @@ st.caption(run_dir)
 if outline_png is None:
     st.info("Only the preview exists for this run. Re-run it with `--save` to generate "
             "the sheets, the palette and the SVGs.")
-    st.image(row["filepath"], use_container_width=True)
+    left, right = st.columns(2)
+    left.image(row["filepath"], use_container_width=True, caption="Preview")
+    if fidelity_png:
+        right.image(fidelity_png, use_container_width=True, caption="Colour error versus the photo")
 else:
-    tabs = st.tabs(["Outline sheet", "Colour sheet", "Palette", "Preview"])
+    tabs = st.tabs(["Outline sheet", "Colour sheet", "Palette", "Preview", "Fidelity"])
     with tabs[0]:
         st.image(outline_png, use_container_width=True)
     with tabs[1]:
@@ -177,6 +185,10 @@ else:
             right.dataframe(pd.read_csv(palette_csv), hide_index=True, use_container_width=True)
     with tabs[3]:
         st.image(row["filepath"], use_container_width=True)
+    with tabs[4]:
+        if fidelity_png:
+            st.image(fidelity_png, use_container_width=True,
+                     caption="Colour error versus the photo. Bright = palette is far from the original.")
 
     dl_cols = st.columns(2)
     for col, path, label in zip(dl_cols, (svg_outline, svg_color),
