@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image
 
 from paint_by_numbers.color_reduction import fit_palette, pairwise_delta_e, quantize, rgb_uint8_to_lab
+from paint_by_numbers.diagnostics import render_palette_joins
 from paint_by_numbers.fidelity import delta_e_map, fidelity_stats, render_heatmap
 from paint_by_numbers.labeling import analyze_regions, render_labeled_rasters
 from paint_by_numbers.palette import create_color_palette
@@ -135,10 +136,27 @@ def run_single_config(
             _save_png(os.path.join(run_dir, f"quantized_raw_{param_str}.png"), centers_rgb[idx])
 
         t0 = time.time()
-        idx = smooth_boundaries(idx, len(centers_rgb), boundary_sigma)
-        idx = enforce_min_width(idx, int(min_width))
-        idx = absorb_small_regions(idx, pairwise_delta_e(centers_lab), int(min_area))
+        def _cleanup(index_map, palette_lab):
+            index_map = smooth_boundaries(index_map, len(palette_lab), boundary_sigma)
+            index_map = enforce_min_width(index_map, int(min_width))
+            return absorb_small_regions(index_map, pairwise_delta_e(palette_lab), int(min_area))
+
+        idx = _cleanup(idx, centers_lab)
         logger.info("Region cleanup done (%.2fs)", time.time() - t0)
+
+        raw_centers = palette_info.get("raw_centers_lab")
+        if debug and raw_centers is not None:
+            t0 = time.time()
+            key_raw = ("quantized_raw", key_palette)
+            idx_raw = cache.get(key_raw)
+            if idx_raw is None:
+                idx_raw = quantize(smoothed, raw_centers)
+                cache[key_raw] = idx_raw.astype(np.uint8)
+            idx_raw = _cleanup(idx_raw.astype(np.int32), raw_centers)
+            joins_stats = render_palette_joins(centers_rgb[idx], idx_raw, idx,
+                                               os.path.join(run_dir, f"palette_joins_{param_str}.png"))
+            palette_info = {**palette_info, **joins_stats}
+            logger.info("Palette joins image done (%.2fs)", time.time() - t0)
 
         quantized = centers_rgb[idx]
         _save_png(quantized_path, quantized)
@@ -153,7 +171,7 @@ def run_single_config(
         "regions": int(n_regions),
         "colors": int(n_colors),
         "colors_used": int(len(np.unique(comp_color))),
-        **{k: int(v) for k, v in palette_info.items()},
+        **{k: int(v) for k, v in palette_info.items() if isinstance(v, (int, np.integer))},
         "area_min": int(areas.min()),
         "area_median": float(np.median(areas)),
         "area_p10": float(np.percentile(areas, 10)),

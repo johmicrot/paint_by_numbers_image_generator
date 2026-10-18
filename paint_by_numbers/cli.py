@@ -125,6 +125,7 @@ def main():
         format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+    logging.getLogger("PIL").setLevel(logging.INFO)
 
     try:
         border_color = np.array([int(c) for c in args.border.split(",")], dtype=np.uint8)

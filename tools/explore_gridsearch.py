@@ -163,6 +163,7 @@ colored_png = _output("labeled")
 palette_png = _output("palette")
 palette_csv = _output("palette", "csv")
 fidelity_png = _output("fidelity")
+joins_png = _output("palette_joins")
 svg_outline = _output("pbn_outline", "svg")
 svg_color = _output("pbn_color", "svg")
 
@@ -171,12 +172,18 @@ st.caption(run_dir)
 if outline_png is None:
     st.info("Only the preview exists for this run. Re-run it with `--save` to generate "
             "the sheets, the palette and the SVGs.")
-    left, right = st.columns(2)
-    left.image(row["filepath"], use_container_width=True, caption="Preview")
+    panels = [(row["filepath"], "Preview")]
     if fidelity_png:
-        right.image(fidelity_png, use_container_width=True, caption="Colour error versus the photo")
+        panels.append((fidelity_png, "Colour error versus the photo"))
+    if joins_png:
+        panels.append((joins_png, "Palette separation: red = shapes joined, green = new division"))
+    for col, (path, cap) in zip(st.columns(len(panels)), panels):
+        col.image(path, use_container_width=True, caption=cap)
 else:
-    tabs = st.tabs(["Outline sheet", "Colour sheet", "Palette", "Preview", "Fidelity"])
+    tab_names = ["Outline sheet", "Colour sheet", "Palette", "Preview", "Fidelity"]
+    if joins_png:
+        tab_names.append("Palette joins")
+    tabs = st.tabs(tab_names)
     with tabs[0]:
         st.image(outline_png, use_container_width=True)
     with tabs[1]:
@@ -193,6 +200,11 @@ else:
         if fidelity_png:
             st.image(fidelity_png, use_container_width=True,
                      caption="Colour error versus the photo. Bright = palette is far from the original.")
+    if joins_png:
+        with tabs[5]:
+            st.image(joins_png, use_container_width=True,
+                     caption="What palette separation changed: red boundaries were removed (shapes joined), "
+                             "green were added by re-spent colours, grey unchanged.")
 
     dl_cols = st.columns(2)
     for col, path, label in zip(dl_cols, (svg_outline, svg_color),

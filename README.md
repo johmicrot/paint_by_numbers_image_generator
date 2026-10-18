@@ -104,6 +104,7 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `quantized_<params>.png` | always | Final flat-colour image. This is what the explorer shows. |
 | `index_<params>.png`, `palette_<params>.npy` | always | Cache: 8-bit palette index map and palette colours. |
 | `stats_<params>.json` | always | Region count, final palette size and merges, smallest and median region area, colour error (mean, 95th percentile, max delta E 2000), run time. |
+| `palette_joins_<params>.png` | `--debug` | The result with boundaries coloured by what palette separation did: red were removed (shapes joined), green were added by re-spent colours. |
 | `fidelity_<params>.png` | always | Heatmap of colour error versus the photo on a fixed 0 to 20 delta E 2000 scale, so runs compare directly. |
 | `labeled_<params>.png` | `--save` | Colour fill, outlines and numbers. |
 | `labeled_outline_<params>.png` | `--save` | White background, outlines and numbers. The printable sheet. |

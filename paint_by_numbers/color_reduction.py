@@ -211,10 +211,12 @@ def fit_palette(
     kmeans.fit(sample)
     centers = kmeans.cluster_centers_.astype(np.float32)
 
-    info = {"palette_merges": 0, "palette_dropped": 0}
+    info = {"palette_merges": 0, "palette_dropped": 0, "raw_centers_lab": None}
     if min_delta_e > 0:
+        raw = centers[np.argsort(centers[:, 0])].copy()
         centers, merges, dropped = enforce_palette_separation(sample, centers, min_delta_e, seed=seed)
-        info = {"palette_merges": int(merges), "palette_dropped": int(dropped)}
+        info = {"palette_merges": int(merges), "palette_dropped": int(dropped),
+                "raw_centers_lab": raw if (merges or dropped) else None}
         if merges or dropped:
             logger.info("Palette separation (min delta E %.1f): %d merged and re-spent, %d dropped -> %d colours",
                         min_delta_e, merges, dropped, len(centers))
