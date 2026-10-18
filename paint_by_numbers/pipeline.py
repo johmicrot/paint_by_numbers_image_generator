@@ -14,7 +14,7 @@ import time
 import numpy as np
 from PIL import Image
 
-from paint_by_numbers.color_reduction import fit_palette, quantize, rgb_uint8_to_lab
+from paint_by_numbers.color_reduction import fit_palette, pairwise_delta_e, quantize, rgb_uint8_to_lab
 from paint_by_numbers.fidelity import delta_e_map, fidelity_stats, render_heatmap
 from paint_by_numbers.labeling import analyze_regions, render_labeled_rasters
 from paint_by_numbers.palette import create_color_palette
@@ -47,6 +47,7 @@ def run_single_config(
     spatial_radius: int = None,
     work_width: int = 1400,
     skin_boost: bool = False,
+    min_palette_delta_e: float = 4.0,
     save: bool = False,
     debug: bool = False,
     no_cache: bool = False,
@@ -74,7 +75,8 @@ def run_single_config(
         f"sm{format_param(float(smooth))}_"
         f"ma{int(min_area)}_"
         f"bs{format_param(float(boundary_sigma))}_"
-        f"mw{int(min_width)}"
+        f"mw{int(min_width)}_"
+        f"pd{format_param(float(min_palette_delta_e))}"
     )
     run_dir = os.path.join(outdir, "runs", param_str)
     os.makedirs(run_dir, exist_ok=True)
@@ -95,11 +97,12 @@ def run_single_config(
         idx = np.array(Image.open(index_path)).astype(np.int32)
         centers_rgb = np.load(palette_path)
         centers_lab = rgb_uint8_to_lab(centers_rgb)
+        palette_info = {}
         quantized = centers_rgb[idx]
     else:
         cache = stage_cache if stage_cache is not None else {}
         key_smooth = ("smoothed", float(smooth), int(spatial_radius), int(work_width))
-        key_palette = ("palette", key_smooth, int(color_count), bool(skin_boost), int(seed))
+        key_palette = ("palette", key_smooth, int(color_count), bool(skin_boost), float(min_palette_delta_e), int(seed))
         key_quant = ("quantized", key_palette)
 
         t0 = time.time()
@@ -116,9 +119,10 @@ def run_single_config(
         t0 = time.time()
         palette = cache.get(key_palette)
         if palette is None:
-            palette = fit_palette(smoothed, int(color_count), skin_boost=skin_boost, seed=seed)
+            palette = fit_palette(smoothed, int(color_count), skin_boost=skin_boost,
+                                  min_delta_e=min_palette_delta_e, seed=seed)
             cache[key_palette] = palette
-        centers_lab, centers_rgb = palette
+        centers_lab, centers_rgb, palette_info = palette
         idx = cache.get(key_quant)
         if idx is None:
             idx = quantize(smoothed, centers_lab)
@@ -131,9 +135,9 @@ def run_single_config(
             _save_png(os.path.join(run_dir, f"quantized_raw_{param_str}.png"), centers_rgb[idx])
 
         t0 = time.time()
-        idx = smooth_boundaries(idx, int(color_count), boundary_sigma)
+        idx = smooth_boundaries(idx, len(centers_rgb), boundary_sigma)
         idx = enforce_min_width(idx, int(min_width))
-        idx = absorb_small_regions(idx, centers_lab, int(min_area))
+        idx = absorb_small_regions(idx, pairwise_delta_e(centers_lab), int(min_area))
         logger.info("Region cleanup done (%.2fs)", time.time() - t0)
 
         quantized = centers_rgb[idx]
@@ -141,12 +145,15 @@ def run_single_config(
         _save_png(index_path, idx.astype(np.uint8))
         np.save(palette_path, centers_rgb)
 
+    n_colors = len(centers_rgb)
     comp, comp_color, areas = label_regions(idx)
     n_regions = len(areas)
     stats = {
         "params": param_str,
         "regions": int(n_regions),
+        "colors": int(n_colors),
         "colors_used": int(len(np.unique(comp_color))),
+        **{k: int(v) for k, v in palette_info.items()},
         "area_min": int(areas.min()),
         "area_median": float(np.median(areas)),
         "area_p10": float(np.percentile(areas, 10)),
@@ -158,7 +165,7 @@ def run_single_config(
     del de
     logger.info("Fidelity done (%.2fs)", time.time() - t0)
     logger.info("Regions: %d | smallest %d px | median %.0f px | colours used %d/%d | delta E mean %.1f p95 %.1f",
-                n_regions, stats["area_min"], stats["area_median"], stats["colors_used"], color_count,
+                n_regions, stats["area_min"], stats["area_median"], stats["colors_used"], n_colors,
                 stats["delta_e_mean"], stats["delta_e_p95"])
 
     stats["seconds"] = round(time.time() - t_run, 2)
@@ -169,7 +176,7 @@ def run_single_config(
 
     # ---- Full outputs: colour sheet, labeled rasters, SVGs --------------------
     t0 = time.time()
-    percentages = np.bincount(idx.ravel(), minlength=int(color_count)) / idx.size * 100.0
+    percentages = np.bincount(idx.ravel(), minlength=n_colors) / idx.size * 100.0
     create_color_palette(centers_rgb, percentages, run_dir, param_str)
 
     geoms = analyze_regions(comp, n_regions)

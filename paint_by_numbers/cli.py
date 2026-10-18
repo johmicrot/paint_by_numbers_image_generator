@@ -81,6 +81,10 @@ def parse_arguments():
     p.add_argument("--work_width", type=int, default=1400,
                    help="Run the smoothing step at this width when the image is wider, then upsample. "
                         "Keeps run time bounded on large photos. 0 = always full resolution.")
+    p.add_argument("--min_palette_delta_e", type=float, default=4.0,
+                   help="Minimum CIEDE2000 distance between any two palette colours. Closer pairs are "
+                        "merged and the slot re-spent where colour error is largest. 0 disables. "
+                        "Roughly: 2 is barely visible side by side, 4 is clearly different.")
     p.add_argument("--skin-boost", action="store_true",
                    help="Oversample light skin tones and seed skin colours into the palette. "
                         "Use for portraits.")
@@ -172,6 +176,7 @@ def main():
             spatial_radius=args.spatial_radius,
             work_width=args.work_width,
             skin_boost=args.skin_boost,
+            min_palette_delta_e=args.min_palette_delta_e,
             save=args.save,
             debug=args.debug,
             no_cache=args.no_cache,
@@ -187,10 +192,10 @@ def main():
     elapsed = time.time() - t_start
     logger.info("Grid search complete: %d configuration(s) in %.1fs -> %s", total, elapsed, args.outdir)
     if total > 1:
-        logger.info("%-40s %8s %10s %12s %8s %8s", "params", "regions", "min area", "median area", "dE mean", "secs")
+        logger.info("%-44s %7s %7s %10s %12s %8s %6s", "params", "colours", "regions", "min area", "median area", "dE mean", "secs")
         for s in results:
-            logger.info("%-40s %8d %10d %12.0f %8.1f %8.1f",
-                        s["params"], s["regions"], s["area_min"], s["area_median"],
+            logger.info("%-44s %7d %7d %10d %12.0f %8.1f %6.1f",
+                        s["params"], s["colors"], s["regions"], s["area_min"], s["area_median"],
                         s["delta_e_mean"], s["seconds"])
         summary_path = os.path.join(args.outdir, "grid_summary.csv")
         with open(summary_path, "w", newline="") as f:

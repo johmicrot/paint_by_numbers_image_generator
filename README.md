@@ -35,7 +35,7 @@ Outputs land in `results/GS1/runs/<params>/`.
 ## How it works
 
 1. **Edge-preserving smoothing** (mean shift). Flattens texture, noise and JPEG block artefacts into locally constant patches while keeping real edges. This is what stops region boundaries from following noise. Big photos are smoothed at `--work_width` and upsampled, so this step takes a few seconds regardless of input size.
-2. **Palette fit + quantisation.** KMeans in CIELAB on the smoothed image; every pixel is assigned its nearest palette colour. The palette is sorted dark to light.
+2. **Palette fit + quantisation.** KMeans in CIELAB on the smoothed image. Any two palette colours closer than `--min_palette_delta_e` are merged, since a painter could not tell them apart, and the freed slot is re-spent by splitting the cluster with the largest colour error. Every pixel is then assigned its nearest palette colour. The palette is sorted dark to light.
 3. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width` are reassigned, and every region smaller than `--min_area` is merged into the adjacent region with the closest colour. Every remaining region is big enough to paint.
 4. **Sheet generation** (with `--save`). Each region's outline is traced as a simplified polygon, its number is placed at the point farthest from any edge and sized to fit, and the result is written as labeled PNGs and SVGs.
 
@@ -83,6 +83,7 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--min_width` | `3` | yes | Minimum region width in pixels. Narrower parts are reassigned to the nearest neighbour. |
 | `--spatial_radius` | auto (1% of working width) | | Mean-shift spatial window in px. Larger is flatter and slower. |
 | `--work_width` | `1400` | | Smoothing runs at this width when the photo is wider, then the flat result is upsampled. Keeps run time bounded on big photos. `0` forces full resolution. |
+| `--min_palette_delta_e` | `4.0` | | Minimum CIEDE2000 distance between any two palette colours. Closer pairs are merged and re-spent where the error is largest. If the image has fewer distinguishable colours than `--colors`, the palette comes out shorter. `0` disables. |
 | `--skin-boost` | off | | Oversample light skin tones and seed skin colours into the palette. Use for portraits. |
 | `--label_scale_factor` | `2` | | Upscale factor for the labeled PNGs. |
 | `--border` | `50,50,50` | | RGB outline colour. |
@@ -102,8 +103,8 @@ Grid parameters accept one or more space-separated values; every combination is 
 |---|---|---|
 | `quantized_<params>.png` | always | Final flat-colour image. This is what the explorer shows. |
 | `index_<params>.png`, `palette_<params>.npy` | always | Cache: 8-bit palette index map and palette colours. |
-| `stats_<params>.json` | always | Region count, smallest and median region area, colour error (mean, 95th percentile, max delta E), run time. |
-| `fidelity_<params>.png` | always | Heatmap of colour error versus the photo on a fixed 0 to 25 delta E scale, so runs compare directly. |
+| `stats_<params>.json` | always | Region count, final palette size and merges, smallest and median region area, colour error (mean, 95th percentile, max delta E 2000), run time. |
+| `fidelity_<params>.png` | always | Heatmap of colour error versus the photo on a fixed 0 to 20 delta E 2000 scale, so runs compare directly. |
 | `labeled_<params>.png` | `--save` | Colour fill, outlines and numbers. |
 | `labeled_outline_<params>.png` | `--save` | White background, outlines and numbers. The printable sheet. |
 | `pbn_outline_<params>.svg`, `pbn_color_<params>.svg` | `--save` | Same two sheets as vector graphics. Print at any size. |
@@ -111,7 +112,7 @@ Grid parameters accept one or more space-separated values; every combination is 
 
 ### Reading the fidelity score
 
-Delta E is the perceptual colour difference between a pixel in the photo and the palette colour it was given. Around 2 is the smallest difference an eye can see; a mean of 5 to 8 is typical for a 40 to 60 colour palette. The heatmap shows where the error is: stripes across a sky mean banding, a bright face means the palette spent its colours elsewhere, and a uniformly dim map means the palette is doing its job. Use it with the region count: fewer regions at the same delta E is a better configuration.
+Delta E 2000 is the perceptual colour difference between a pixel in the photo and the palette colour it was given. Around 1 is the smallest difference an eye can see and 2 to 3 is visible side by side; a mean of 3 to 5 is typical for a 40 to 60 colour palette. The score is computed at the working width, so it is the same metric at any input size. The heatmap shows where the error is: stripes across a sky mean banding, a bright face means the palette spent its colours elsewhere, and a uniformly dim map means the palette is doing its job. Use it with the region count: fewer regions at the same delta E is a better configuration.
 
 ### Tuning guide
 
@@ -120,7 +121,8 @@ Delta E is the perceptual colour difference between a pixel in the photo and the
 - **Edges look jagged**: raise `--boundary_sigma`. Lower it if fine detail is being rounded away.
 - **Regions with no number**: they are too narrow for a digit. Raise `--min_width` or `--min_area`.
 - **A face is getting too few colours**: add `--skin-boost`.
-- **Palette banding in gradients** (sky split into a few flat bands, bright stripes in the heatmap): this is inherent to a fixed palette; more `--colors` makes the bands finer.
+- **Palette banding in gradients** (sky split into a few flat bands, bright stripes in the heatmap): this is inherent to a fixed palette; more `--colors` makes the bands finer, and `--min_palette_delta_e` stops the extra colours being wasted on near-duplicates elsewhere.
+- **Palette comes out shorter than `--colors`**: the image does not contain that many distinguishable colours at the current smoothing. Lower `--min_palette_delta_e` if you want them anyway.
 
 ### Fast parameter search
 

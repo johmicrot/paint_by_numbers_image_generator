@@ -32,6 +32,7 @@ _PARAM_SPEC = {
     "ma": ("MinArea", int),
     "bs": ("BoundarySigma", lambda s: float(s.replace("p", "."))),
     "mw": ("MinWidth", int),
+    "pd": ("PaletteSep", lambda s: float(s.replace("p", "."))),
 }
 _PART_RE = re.compile(r"^([a-z]+)(.+)$")
 
@@ -63,6 +64,7 @@ def load_data(directory):
                 with open(stats_path) as fh:
                     s = json.load(fh)
                 row["Regions"] = s.get("regions")
+                row["Colours"] = s.get("colors")
                 row["MedianArea"] = s.get("area_median")
                 row["DeltaE"] = s.get("delta_e_mean")
                 row["DeltaE95"] = s.get("delta_e_p95")
@@ -75,8 +77,8 @@ def load_data(directory):
     df = pd.DataFrame(data)
     param_cols = [c for c, _ in _PARAM_SPEC.values() if c in df.columns]
     if param_cols:
-        df = df.dropna(subset=param_cols)
-        df = df.sort_values(param_cols).reset_index(drop=True)
+        df = df.dropna(subset=param_cols, how="all")
+        df = df.sort_values(param_cols, na_position="last").reset_index(drop=True)
     return df
 
 
@@ -130,6 +132,8 @@ else:
                 caption += f"  \n**Regions** {int(row['Regions'])} | **Median area** {row.get('MedianArea'):.0f} px"
                 if pd.notna(row.get("DeltaE")):
                     caption += f" | **dE** {row['DeltaE']:.1f}"
+                if pd.notna(row.get("Colours")) and int(row["Colours"]) != row.get("Colors"):
+                    caption += f" | **palette** {int(row['Colours'])}"
             st.markdown(caption)
             st.text(row["params"])
 

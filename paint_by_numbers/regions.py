@@ -88,11 +88,13 @@ def adjacent_pairs(comp: np.ndarray, n_regions: int) -> np.ndarray:
 
 
 def absorb_small_regions(
-    idx: np.ndarray, centers_lab: np.ndarray, min_area: int, max_iter: int = 25,
+    idx: np.ndarray, palette_dist: np.ndarray, min_area: int, max_iter: int = 25,
 ) -> np.ndarray:
     """Merge every region smaller than *min_area* px into the adjacent region
-    whose palette colour is closest in CIELAB, preferring neighbours that are
-    themselves large enough. Repeats until no small region remains.
+    whose palette colour is closest, preferring neighbours that are themselves
+    large enough. Repeats until no small region remains.
+
+    palette_dist : (K, K) perceptual distance between palette entries
     """
     idx = idx.astype(np.int32, copy=False)
     if min_area <= 1:
@@ -112,7 +114,7 @@ def absorb_small_regions(
         if src.size == 0:
             break
 
-        dist = np.linalg.norm(centers_lab[comp_color[src]] - centers_lab[comp_color[dst]], axis=1)
+        dist = palette_dist[comp_color[src], comp_color[dst]].astype(np.float64)
         dist = dist + np.where(small[dst], 1000.0, 0.0)
         order = np.lexsort((dist, src))
         src, dst = src[order], dst[order]
