@@ -14,6 +14,7 @@ dependencies = [
     "scikit-learn",
     "Pillow",
     "opencv-python",
+    "PyMaxflow",
 ]
 
 [project.optional-dependencies]

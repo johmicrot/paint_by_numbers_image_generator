@@ -33,6 +33,7 @@ _PARAM_SPEC = {
     "bs": ("BoundarySigma", lambda s: float(s.replace("p", "."))),
     "mw": ("MinWidth", int),
     "pd": ("PaletteSep", lambda s: float(s.replace("p", "."))),
+    "gc": ("GraphCut", lambda s: float(s.replace("p", "."))),
 }
 _PART_RE = re.compile(r"^([a-z]+)(.+)$")
 
@@ -45,6 +46,8 @@ def load_data(directory):
 
     for f in files:
         basename = os.path.basename(f)
+        if basename.startswith("quantized_raw_"):  # --debug intermediate, not a run
+            continue
         param_str = basename[len("quantized_"):-len(".png")]
         row = {"filepath": f, "params": param_str}
 

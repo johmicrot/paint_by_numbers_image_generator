@@ -36,8 +36,9 @@ Outputs land in `results/GS1/runs/<params>/`.
 
 1. **Edge-preserving smoothing** (mean shift). Flattens texture, noise and JPEG block artefacts into locally constant patches while keeping real edges. This is what stops region boundaries from following noise. Big photos are smoothed at `--work_width` and upsampled, so this step takes a few seconds regardless of input size.
 2. **Palette fit + quantisation.** KMeans in CIELAB on the smoothed image. Any two palette colours closer than `--min_palette_delta_e` are merged, since a painter could not tell them apart, and the freed slot is re-spent by splitting the cluster with the largest colour error. Every pixel is then assigned its nearest palette colour. The palette is sorted dark to light.
-3. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width` are reassigned, and every region smaller than `--min_area` is merged into the adjacent region with the closest colour. Every remaining region is big enough to paint.
-4. **Sheet generation** (with `--save`). Each region's outline is traced as a simplified polygon, its number is placed at the point farthest from any edge and sized to fit, and the result is written as labeled PNGs and SVGs.
+3. **Graph-cut relabelling.** Nearest-colour assignment decides each pixel on its own, so textured areas come out as speckle. A graph cut (Potts model, alpha-expansion) re-chooses the labels to minimise colour error plus `--gc_lambda` per pixel of region boundary. Speckle whose colour gain is smaller than its boundary cost dissolves into its surroundings, wiggly edges straighten, and real colour edges stay put.
+4. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width` are reassigned, and every region smaller than `--min_area` is merged into the adjacent region with the closest colour. Every remaining region is big enough to paint.
+5. **Sheet generation** (with `--save`). Each region's outline is traced as a simplified polygon, its number is placed at the point farthest from any edge and sized to fit, and the result is written as labeled PNGs and SVGs.
 
 Numbers on the sheet match the colour sheet: region number *n* is palette row *n*.
 
@@ -79,10 +80,12 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--colors` | `50` | yes | Number of palette colours (2 to 255). |
 | `--smooth` | `22` | yes | Mean-shift colour radius. Higher merges more texture into flat patches; `0` disables smoothing. Try 10 to 40. |
 | `--min_area` | `150` | yes | Minimum region area in pixels. Smaller regions are merged into their closest-coloured neighbour. |
+| `--gc_lambda` | `8` | yes | Graph-cut boundary cost in delta E per boundary pixel. Higher dissolves more speckle and straightens edges; `0` disables the graph cut. Try 4 to 16. |
 | `--boundary_sigma` | `1.5` | yes | Blur radius (px) used to round off region edges. `0` disables. |
 | `--min_width` | `3` | yes | Minimum region width in pixels. Narrower parts are reassigned to the nearest neighbour. |
 | `--spatial_radius` | auto (1% of working width) | | Mean-shift spatial window in px. Larger is flatter and slower. |
 | `--work_width` | `1400` | | Smoothing runs at this width when the photo is wider, then the flat result is upsampled. Keeps run time bounded on big photos. `0` forces full resolution. |
+| `--gc_cycles` | `1` | | Graph-cut passes over the palette. The first pass does nearly all the work; a second changes well under 1% of pixels. |
 | `--min_palette_delta_e` | `4.0` | | Minimum CIEDE2000 distance between any two palette colours. Closer pairs are merged and re-spent where the error is largest. If the image has fewer distinguishable colours than `--colors`, the palette comes out shorter. `0` disables. |
 | `--skin-boost` | off | | Oversample light skin tones and seed skin colours into the palette. Use for portraits. |
 | `--label_scale_factor` | `2` | | Upscale factor for the labeled PNGs. |
@@ -90,7 +93,7 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--print_width_cm` | `70` | | Physical width written into the SVGs so they print to size. `0` to omit. |
 | `--seed` | `0` | | Random seed for palette fitting. Same seed, same palette. |
 | `--save` | off | | Write the colour sheet, labeled PNGs and SVGs. Without it only the quantised preview is written. |
-| `--debug` | off | | Verbose logging plus the smoothed and pre-cleanup images. |
+| `--debug` | off | | Verbose logging plus the smoothed, raw-quantised, graph-cut and palette-joins images. |
 | `--no-cache` | off | | Recompute even if this configuration's results already exist. |
 | `--grid-crop` | off | | Process only the centre of the image, preserving aspect ratio. `0.25` keeps the centre 25% of the area. |
 | `--preview` | off | | Process a small square crop at a chosen point. |
@@ -104,6 +107,7 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `quantized_<params>.png` | always | Final flat-colour image. This is what the explorer shows. |
 | `index_<params>.png`, `palette_<params>.npy` | always | Cache: 8-bit palette index map and palette colours. |
 | `stats_<params>.json` | always | Region count, final palette size and merges, smallest and median region area, colour error (mean, 95th percentile, max delta E 2000), run time. |
+| `smoothed_<params>.png`, `quantized_raw_<params>.png`, `graphcut_<params>.png` | `--debug` | The image after each stage: smoothing, nearest-colour quantisation, graph-cut relabelling. |
 | `palette_joins_<params>.png` | `--debug` | The result with boundaries coloured by what palette separation did: red were removed (shapes joined), green were added by re-spent colours. |
 | `fidelity_<params>.png` | always | Heatmap of colour error versus the photo on a fixed 0 to 20 delta E 2000 scale, so runs compare directly. |
 | `labeled_<params>.png` | `--save` | Colour fill, outlines and numbers. |
@@ -118,6 +122,7 @@ Delta E 2000 is the perceptual colour difference between a pixel in the photo an
 ### Tuning guide
 
 - **Too many small fiddly regions**: raise `--smooth` first, then `--min_area`.
+- **Textured areas look like camouflage** (rocks, foliage, fabric broken into same-sized blobs): `--min_area` is the main lever; on a 2 MP photo 1000 px is a sensible floor. Then raise `--gc_lambda` for cleaner, less wiggly region shapes. Lower `--gc_lambda` (or `0`) if small real features are being swallowed.
 - **Real edges are disappearing** (a jawline merges into the background): lower `--smooth`, or lower `--spatial_radius`.
 - **Edges look jagged**: raise `--boundary_sigma`. Lower it if fine detail is being rounded away.
 - **Regions with no number**: they are too narrow for a digit. Raise `--min_width` or `--min_area`.

@@ -72,6 +72,10 @@ def parse_arguments():
                         "closest-coloured neighbour.")
     p.add_argument("--boundary_sigma", type=float, nargs="+", default=[1.5],
                    help="Gaussian sigma (px) used to round off region boundaries. 0 disables.")
+    p.add_argument("--gc_lambda", type=float, nargs="+", default=[8],
+                   help="Graph-cut boundary cost, in delta E per boundary pixel. Labels are chosen to "
+                        "minimise colour error plus this cost for every pixel of region boundary, so "
+                        "higher values dissolve speckle and straighten edges. 0 disables.")
 
     # --- Single-value parameters ---
     p.add_argument("--min_width", type=int, nargs="+", default=[3],
@@ -81,6 +85,8 @@ def parse_arguments():
     p.add_argument("--work_width", type=int, default=1400,
                    help="Run the smoothing step at this width when the image is wider, then upsample. "
                         "Keeps run time bounded on large photos. 0 = always full resolution.")
+    p.add_argument("--gc_cycles", type=int, default=1,
+                   help="Graph-cut passes over the palette. The first pass does nearly all the work.")
     p.add_argument("--min_palette_delta_e", type=float, default=4.0,
                    help="Minimum CIEDE2000 distance between any two palette colours. Closer pairs are "
                         "merged and the slot re-spent where colour error is largest. 0 disables. "
@@ -157,15 +163,15 @@ def main():
 
     # Order the grid so runs sharing a smoothed image / palette are adjacent and the
     # stage cache gets maximal reuse.
-    param_grid = list(product(args.smooth, args.colors, args.min_area, args.boundary_sigma, args.min_width))
+    param_grid = list(product(args.smooth, args.colors, args.gc_lambda, args.min_area, args.boundary_sigma, args.min_width))
     total = len(param_grid)
     t_start = time.time()
     results = []
     stage_cache: dict = {}
 
-    for i, (smooth, color_count, min_area, boundary_sigma, min_width) in enumerate(param_grid, 1):
-        logger.info("[%d/%d] colors=%d smooth=%s min_area=%d boundary_sigma=%s min_width=%d  (%.0fs elapsed)",
-                    i, total, color_count, smooth, min_area, boundary_sigma, min_width, time.time() - t_start)
+    for i, (smooth, color_count, gc_lambda, min_area, boundary_sigma, min_width) in enumerate(param_grid, 1):
+        logger.info("[%d/%d] colors=%d smooth=%s gc_lambda=%s min_area=%d boundary_sigma=%s min_width=%d  (%.0fs elapsed)",
+                    i, total, color_count, smooth, gc_lambda, min_area, boundary_sigma, min_width, time.time() - t_start)
         stats = run_single_config(
             image=image,
             outdir=args.outdir,
@@ -178,6 +184,8 @@ def main():
             work_width=args.work_width,
             skin_boost=args.skin_boost,
             min_palette_delta_e=args.min_palette_delta_e,
+            gc_lambda=float(gc_lambda),
+            gc_cycles=args.gc_cycles,
             save=args.save,
             debug=args.debug,
             no_cache=args.no_cache,
@@ -193,9 +201,9 @@ def main():
     elapsed = time.time() - t_start
     logger.info("Grid search complete: %d configuration(s) in %.1fs -> %s", total, elapsed, args.outdir)
     if total > 1:
-        logger.info("%-44s %7s %7s %10s %12s %8s %6s", "params", "colours", "regions", "min area", "median area", "dE mean", "secs")
+        logger.info("%-50s %7s %7s %10s %12s %8s %6s", "params", "colours", "regions", "min area", "median area", "dE mean", "secs")
         for s in results:
-            logger.info("%-44s %7d %7d %10d %12.0f %8.1f %6.1f",
+            logger.info("%-50s %7d %7d %10d %12.0f %8.1f %6.1f",
                         s["params"], s["colors"], s["regions"], s["area_min"], s["area_median"],
                         s["delta_e_mean"], s["seconds"])
         summary_path = os.path.join(args.outdir, "grid_summary.csv")

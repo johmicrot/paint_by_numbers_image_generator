@@ -4,6 +4,7 @@ scikit-image
 scikit-learn
 Pillow
 opencv-python
+PyMaxflow
 
 # Optional: for explore_gridsearch.py and square_drawer.py
 streamlit

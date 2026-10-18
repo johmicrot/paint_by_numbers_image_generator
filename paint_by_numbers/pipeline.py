@@ -2,8 +2,9 @@
 
   1. Edge-preserving (mean-shift) smoothing
   2. Palette fit (KMeans in CIELAB) and per-pixel quantisation
-  3. Region cleanup: boundary smoothing, minimum width, small-region absorption
-  4. With --save: colour sheet, labeled rasters and SVGs
+  3. Graph-cut relabelling (Potts model): colour error vs. boundary length
+  4. Region cleanup: boundary smoothing, minimum width, small-region absorption
+  5. With --save: colour sheet, labeled rasters and SVGs
 """
 
 import json
@@ -17,6 +18,7 @@ from PIL import Image
 from paint_by_numbers.color_reduction import fit_palette, pairwise_delta_e, quantize, rgb_uint8_to_lab
 from paint_by_numbers.diagnostics import render_palette_joins
 from paint_by_numbers.fidelity import delta_e_map, fidelity_stats, render_heatmap
+from paint_by_numbers.graphcut import potts_labels
 from paint_by_numbers.labeling import analyze_regions, render_labeled_rasters
 from paint_by_numbers.palette import create_color_palette
 from paint_by_numbers.regions import (
@@ -49,6 +51,8 @@ def run_single_config(
     work_width: int = 1400,
     skin_boost: bool = False,
     min_palette_delta_e: float = 4.0,
+    gc_lambda: float = 8.0,
+    gc_cycles: int = 1,
     save: bool = False,
     debug: bool = False,
     no_cache: bool = False,
@@ -62,9 +66,9 @@ def run_single_config(
     """Execute one full pipeline run and return a stats dict.
 
     *stage_cache* (optional dict shared across grid-search runs) memoises the
-    smoothed image, the palette and the raw quantisation, which depend only on
-    a subset of the parameters, so a grid over min_area / boundary_sigma /
-    min_width costs only the cleanup step per configuration.
+    smoothed image, the palette, the raw quantisation and the graph-cut labels,
+    which depend only on a subset of the parameters, so a grid over min_area /
+    boundary_sigma / min_width costs only the cleanup step per configuration.
     """
     if border_color is None:
         border_color = np.array([50, 50, 50], dtype=np.uint8)
@@ -77,7 +81,8 @@ def run_single_config(
         f"ma{int(min_area)}_"
         f"bs{format_param(float(boundary_sigma))}_"
         f"mw{int(min_width)}_"
-        f"pd{format_param(float(min_palette_delta_e))}"
+        f"pd{format_param(float(min_palette_delta_e))}_"
+        f"gc{format_param(float(gc_lambda))}"
     )
     run_dir = os.path.join(outdir, "runs", param_str)
     os.makedirs(run_dir, exist_ok=True)
@@ -105,6 +110,7 @@ def run_single_config(
         key_smooth = ("smoothed", float(smooth), int(spatial_radius), int(work_width))
         key_palette = ("palette", key_smooth, int(color_count), bool(skin_boost), float(min_palette_delta_e), int(seed))
         key_quant = ("quantized", key_palette)
+        key_gc = ("graphcut", key_quant, float(gc_lambda), int(gc_cycles), int(work_width))
 
         t0 = time.time()
         smoothed = cache.get(key_smooth)
@@ -135,6 +141,23 @@ def run_single_config(
         if debug:
             _save_png(os.path.join(run_dir, f"quantized_raw_{param_str}.png"), centers_rgb[idx])
 
+        def _graph_cut(index_map, palette_lab):
+            return potts_labels(smoothed, palette_lab, index_map, lam=gc_lambda,
+                                max_cycles=gc_cycles, work_width=work_width)
+
+        if gc_lambda > 0:
+            t0 = time.time()
+            idx_gc = cache.get(key_gc)
+            if idx_gc is None:
+                idx = _graph_cut(idx, centers_lab)
+                cache[key_gc] = idx.astype(np.uint8)
+                logger.info("Graph cut done (%.2fs)  lambda=%s", time.time() - t0, gc_lambda)
+            else:
+                idx = idx_gc.astype(np.int32)
+                logger.info("Graph cut reused from cache  lambda=%s", gc_lambda)
+            if debug:
+                _save_png(os.path.join(run_dir, f"graphcut_{param_str}.png"), centers_rgb[idx])
+
         t0 = time.time()
         def _cleanup(index_map, palette_lab):
             index_map = smooth_boundaries(index_map, len(palette_lab), boundary_sigma)
@@ -152,7 +175,10 @@ def run_single_config(
             if idx_raw is None:
                 idx_raw = quantize(smoothed, raw_centers)
                 cache[key_raw] = idx_raw.astype(np.uint8)
-            idx_raw = _cleanup(idx_raw.astype(np.int32), raw_centers)
+            idx_raw = idx_raw.astype(np.int32)
+            if gc_lambda > 0:
+                idx_raw = _graph_cut(idx_raw, raw_centers)
+            idx_raw = _cleanup(idx_raw, raw_centers)
             joins_stats = render_palette_joins(centers_rgb[idx], idx_raw, idx,
                                                os.path.join(run_dir, f"palette_joins_{param_str}.png"))
             palette_info = {**palette_info, **joins_stats}
