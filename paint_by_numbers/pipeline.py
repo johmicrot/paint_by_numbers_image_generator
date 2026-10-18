@@ -44,9 +44,11 @@ def run_single_config(
     outdir: str,
     color_count: int,
     smooth: float,
-    min_area: int,
+    min_size_mm: float,
     boundary_sigma: float,
-    min_width: int = 3,
+    px_per_mm: float,
+    print_width_cm: float,
+    min_width_mm: float = 2.0,
     spatial_radius: int = None,
     work_width: int = 1400,
     skin_boost: bool = False,
@@ -58,12 +60,17 @@ def run_single_config(
     no_cache: bool = False,
     label_scale_factor: float = 2.0,
     border_color=None,
-    print_width_cm: float = None,
     seed: int = 0,
     run_index: int = 0,
     stage_cache: dict = None,
 ) -> dict:
     """Execute one full pipeline run and return a stats dict.
+
+    Paintability limits are given in millimetres on the printed sheet and
+    converted with *px_per_mm* (image width / print width): a region must be
+    at least *min_size_mm* square in area and *min_width_mm* across at its
+    narrowest. *print_width_cm* only names the run, so runs at different
+    print sizes never collide.
 
     *stage_cache* (optional dict shared across grid-search runs) memoises the
     smoothed image, the palette, the raw quantisation and the graph-cut labels,
@@ -74,21 +81,27 @@ def run_single_config(
         border_color = np.array([50, 50, 50], dtype=np.uint8)
     if spatial_radius is None:
         spatial_radius = auto_spatial_radius(image, work_width)
+    min_width_px = max(1, int(round(min_width_mm * px_per_mm)))
+    min_area_px = max(1, int(round((min_size_mm * px_per_mm) ** 2)))
 
     param_str = (
         f"clr{int(color_count)}_"
         f"sm{format_param(float(smooth))}_"
-        f"ma{int(min_area)}_"
+        f"ms{format_param(float(min_size_mm))}_"
         f"bs{format_param(float(boundary_sigma))}_"
-        f"mw{int(min_width)}_"
+        f"mw{format_param(float(min_width_mm))}_"
         f"pd{format_param(float(min_palette_delta_e))}_"
-        f"gc{format_param(float(gc_lambda))}"
+        f"gc{format_param(float(gc_lambda))}_"
+        f"pw{format_param(float(print_width_cm))}"
     )
     run_dir = os.path.join(outdir, "runs", param_str)
     os.makedirs(run_dir, exist_ok=True)
 
     logger.info("=== Run %d: %s ===", run_index, param_str)
     logger.info("out: %s", run_dir)
+    logger.info("Scale %.2f px/mm: min size %s mm = %d px area, min width %s mm = %d px",
+                px_per_mm, format_param(float(min_size_mm)), min_area_px,
+                format_param(float(min_width_mm)), min_width_px)
 
     quantized_path = os.path.join(run_dir, f"quantized_{param_str}.png")
     index_path = os.path.join(run_dir, f"index_{param_str}.png")
@@ -161,8 +174,8 @@ def run_single_config(
         t0 = time.time()
         def _cleanup(index_map, palette_lab):
             index_map = smooth_boundaries(index_map, len(palette_lab), boundary_sigma)
-            index_map = enforce_min_width(index_map, int(min_width))
-            return absorb_small_regions(index_map, pairwise_delta_e(palette_lab), int(min_area))
+            index_map = enforce_min_width(index_map, min_width_px)
+            return absorb_small_regions(index_map, pairwise_delta_e(palette_lab), min_area_px)
 
         idx = _cleanup(idx, centers_lab)
         logger.info("Region cleanup done (%.2fs)", time.time() - t0)
@@ -194,6 +207,10 @@ def run_single_config(
     n_regions = len(areas)
     stats = {
         "params": param_str,
+        "print_width_cm": float(print_width_cm),
+        "px_per_mm": round(float(px_per_mm), 3),
+        "min_area_px": int(min_area_px),
+        "min_width_px": int(min_width_px),
         "regions": int(n_regions),
         "colors": int(n_colors),
         "colors_used": int(len(np.unique(comp_color))),
@@ -201,6 +218,9 @@ def run_single_config(
         "area_min": int(areas.min()),
         "area_median": float(np.median(areas)),
         "area_p10": float(np.percentile(areas, 10)),
+        # Side of the square with the same area, on the printed sheet.
+        "region_min_mm": round(float(np.sqrt(areas.min())) / px_per_mm, 2),
+        "region_median_mm": round(float(np.sqrt(np.median(areas))) / px_per_mm, 2),
     }
     t0 = time.time()
     de = delta_e_map(image, centers_lab, idx)
@@ -208,8 +228,8 @@ def run_single_config(
     render_heatmap(de, heatmap_path)
     del de
     logger.info("Fidelity done (%.2fs)", time.time() - t0)
-    logger.info("Regions: %d | smallest %d px | median %.0f px | colours used %d/%d | delta E mean %.1f p95 %.1f",
-                n_regions, stats["area_min"], stats["area_median"], stats["colors_used"], n_colors,
+    logger.info("Regions: %d | smallest %.1f mm | median %.1f mm | colours used %d/%d | delta E mean %.1f p95 %.1f",
+                n_regions, stats["region_min_mm"], stats["region_median_mm"], stats["colors_used"], n_colors,
                 stats["delta_e_mean"], stats["delta_e_p95"])
 
     stats["seconds"] = round(time.time() - t_run, 2)
@@ -230,17 +250,18 @@ def run_single_config(
     t0 = time.time()
     skipped = render_labeled_rasters(
         quantized, geoms, numbers, border_color, run_dir, param_str, scale=label_scale_factor,
+        px_per_mm=px_per_mm,
     )
     h, w = idx.shape
     write_svg(os.path.join(run_dir, f"pbn_outline_{param_str}.svg"), w, h, geoms, numbers,
-              border_rgb=border_color, print_width_cm=print_width_cm)
+              px_per_mm=px_per_mm, border_rgb=border_color)
     write_svg(os.path.join(run_dir, f"pbn_color_{param_str}.svg"), w, h, geoms, numbers,
-              fills_rgb=centers_rgb[comp_color], border_rgb=border_color, print_width_cm=print_width_cm)
+              px_per_mm=px_per_mm, fills_rgb=centers_rgb[comp_color], border_rgb=border_color)
     logger.info("Labeled rasters + SVGs done (%.2fs)", time.time() - t0)
 
     if skipped:
-        logger.warning("%d region(s) too narrow to receive a number (inscribed radius < 2 px); "
-                       "raise --min_width or --min_area to remove them", skipped)
+        logger.warning("%d region(s) too narrow to receive a number (inscribed radius under 1 mm); "
+                       "raise --min_width_mm or --min_size_mm to remove them", skipped)
     stats["unlabeled_regions"] = int(skipped)
     stats["seconds"] = round(time.time() - t_run, 2)
     with open(stats_path, "w") as f:

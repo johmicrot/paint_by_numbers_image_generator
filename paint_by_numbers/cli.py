@@ -15,6 +15,18 @@ from paint_by_numbers.pipeline import run_single_config
 
 logger = logging.getLogger(__name__)
 
+# ISO / North American paper sizes as (short side, long side) in cm.
+PAPER_SIZES_CM = {
+    "a5": (14.8, 21.0), "a4": (21.0, 29.7), "a3": (29.7, 42.0), "a2": (42.0, 59.4),
+    "a1": (59.4, 84.1), "a0": (84.1, 118.9), "letter": (21.59, 27.94), "tabloid": (27.94, 43.18),
+}
+
+
+def paper_width_cm(paper: str, width_px: int, height_px: int) -> float:
+    """Print width for *paper*: a portrait image fills the short side, a landscape one the long side."""
+    short, long = PAPER_SIZES_CM[paper.lower()]
+    return short if height_px >= width_px else long
+
 
 def _crop_grid_center(image: np.ndarray, fraction: float) -> np.ndarray:
     """Crop the centre of *image*, preserving its aspect ratio.
@@ -67,9 +79,12 @@ def parse_arguments():
     p.add_argument("--smooth", type=float, nargs="+", default=[22],
                    help="Mean-shift colour radius (0-255 units). Higher flattens more texture "
                         "into single patches; 0 disables smoothing.")
-    p.add_argument("--min_area", type=int, nargs="+", default=[150],
-                   help="Minimum region area in pixels. Smaller regions are merged into the "
-                        "closest-coloured neighbour.")
+    p.add_argument("--min_size_mm", type=float, nargs="+", default=[10],
+                   help="Smallest region on the printed sheet, as the side of a square of equal "
+                        "area in mm. Smaller regions are merged into the closest-coloured neighbour.")
+    p.add_argument("--min_width_mm", type=float, nargs="+", default=[2],
+                   help="Narrowest part of any region on the printed sheet, in mm; narrower parts "
+                        "are reassigned.")
     p.add_argument("--boundary_sigma", type=float, nargs="+", default=[1.5],
                    help="Gaussian sigma (px) used to round off region boundaries. 0 disables.")
     p.add_argument("--gc_lambda", type=float, nargs="+", default=[8],
@@ -78,8 +93,12 @@ def parse_arguments():
                         "higher values dissolve speckle and straighten edges. 0 disables.")
 
     # --- Single-value parameters ---
-    p.add_argument("--min_width", type=int, nargs="+", default=[3],
-                   help="Minimum region width in pixels; narrower parts are reassigned.")
+    p.add_argument("--print_width_cm", type=float, default=70.0,
+                   help="Width of the printed sheet. Sets the pixels-per-mm scale that the _mm "
+                        "parameters, number sizes and SVG page size are derived from.")
+    p.add_argument("--paper", choices=sorted(PAPER_SIZES_CM), default=None,
+                   help="Paper size preset; sets the print width from the image orientation "
+                        "(a portrait photo fills the short side). Overrides --print_width_cm.")
     p.add_argument("--spatial_radius", type=int, default=None,
                    help="Mean-shift spatial radius in px at the working width (default: ~1%% of it).")
     p.add_argument("--work_width", type=int, default=1400,
@@ -98,8 +117,6 @@ def parse_arguments():
                    help="Upscale factor for the labeled PNG outputs.")
     p.add_argument("--border", default="50,50,50",
                    help="RGB outline colour, e.g. '50,50,50'.")
-    p.add_argument("--print_width_cm", type=float, default=70.0,
-                   help="Physical width written into the SVGs so they print to size. 0 to omit.")
     p.add_argument("--seed", type=int, default=0,
                    help="Random seed for palette fitting.")
     p.add_argument("--save", action="store_true",
@@ -155,6 +172,14 @@ def main():
 
     image = _load_rgb(args.input)
     logger.info("Loaded %s (%d x %d)", args.input, image.shape[1], image.shape[0])
+    print_width_cm = args.print_width_cm
+    if args.paper:
+        print_width_cm = paper_width_cm(args.paper, image.shape[1], image.shape[0])
+    if not print_width_cm or print_width_cm <= 0:
+        raise SystemExit("Error: --print_width_cm must be positive (or use --paper)")
+    # Scale from the full image, so crops keep the same physical region sizes.
+    px_per_mm = image.shape[1] / (print_width_cm * 10.0)
+    logger.info("Print width %.1f cm -> %.2f px/mm", print_width_cm, px_per_mm)
     if args.grid_crop is not None:
         image = _crop_grid_center(image, args.grid_crop)
     if args.preview:
@@ -163,23 +188,25 @@ def main():
 
     # Order the grid so runs sharing a smoothed image / palette are adjacent and the
     # stage cache gets maximal reuse.
-    param_grid = list(product(args.smooth, args.colors, args.gc_lambda, args.min_area, args.boundary_sigma, args.min_width))
+    param_grid = list(product(args.smooth, args.colors, args.gc_lambda, args.min_size_mm, args.boundary_sigma, args.min_width_mm))
     total = len(param_grid)
     t_start = time.time()
     results = []
     stage_cache: dict = {}
 
-    for i, (smooth, color_count, gc_lambda, min_area, boundary_sigma, min_width) in enumerate(param_grid, 1):
-        logger.info("[%d/%d] colors=%d smooth=%s gc_lambda=%s min_area=%d boundary_sigma=%s min_width=%d  (%.0fs elapsed)",
-                    i, total, color_count, smooth, gc_lambda, min_area, boundary_sigma, min_width, time.time() - t_start)
+    for i, (smooth, color_count, gc_lambda, min_size_mm, boundary_sigma, min_width_mm) in enumerate(param_grid, 1):
+        logger.info("[%d/%d] colors=%d smooth=%s gc_lambda=%s min_size_mm=%s boundary_sigma=%s min_width_mm=%s  (%.0fs elapsed)",
+                    i, total, color_count, smooth, gc_lambda, min_size_mm, boundary_sigma, min_width_mm, time.time() - t_start)
         stats = run_single_config(
             image=image,
             outdir=args.outdir,
             color_count=int(color_count),
             smooth=float(smooth),
-            min_area=int(min_area),
+            min_size_mm=float(min_size_mm),
             boundary_sigma=float(boundary_sigma),
-            min_width=int(min_width),
+            px_per_mm=px_per_mm,
+            print_width_cm=print_width_cm,
+            min_width_mm=float(min_width_mm),
             spatial_radius=args.spatial_radius,
             work_width=args.work_width,
             skin_boost=args.skin_boost,
@@ -191,7 +218,6 @@ def main():
             no_cache=args.no_cache,
             label_scale_factor=args.label_scale_factor,
             border_color=border_color,
-            print_width_cm=args.print_width_cm or None,
             seed=args.seed,
             run_index=i,
             stage_cache=stage_cache,
@@ -201,10 +227,10 @@ def main():
     elapsed = time.time() - t_start
     logger.info("Grid search complete: %d configuration(s) in %.1fs -> %s", total, elapsed, args.outdir)
     if total > 1:
-        logger.info("%-50s %7s %7s %10s %12s %8s %6s", "params", "colours", "regions", "min area", "median area", "dE mean", "secs")
+        logger.info("%-56s %7s %7s %9s %10s %8s %6s", "params", "colours", "regions", "min mm", "median mm", "dE mean", "secs")
         for s in results:
-            logger.info("%-50s %7d %7d %10d %12.0f %8.1f %6.1f",
-                        s["params"], s["colors"], s["regions"], s["area_min"], s["area_median"],
+            logger.info("%-56s %7d %7d %9.1f %10.1f %8.1f %6.1f",
+                        s["params"], s["colors"], s["regions"], s["region_min_mm"], s["region_median_mm"],
                         s["delta_e_mean"], s["seconds"])
         summary_path = os.path.join(args.outdir, "grid_summary.csv")
         with open(summary_path, "w", newline="") as f:

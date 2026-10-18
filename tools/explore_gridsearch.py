@@ -29,11 +29,12 @@ if not os.path.exists(root_dir):
 _PARAM_SPEC = {
     "clr": ("Colors", int),
     "sm": ("Smooth", lambda s: float(s.replace("p", "."))),
-    "ma": ("MinArea", int),
+    "ms": ("MinSize_mm", lambda s: float(s.replace("p", "."))),
     "bs": ("BoundarySigma", lambda s: float(s.replace("p", "."))),
-    "mw": ("MinWidth", int),
+    "mw": ("MinWidth_mm", lambda s: float(s.replace("p", "."))),
     "pd": ("PaletteSep", lambda s: float(s.replace("p", "."))),
     "gc": ("GraphCut", lambda s: float(s.replace("p", "."))),
+    "pw": ("PrintWidth_cm", lambda s: float(s.replace("p", "."))),
 }
 _PART_RE = re.compile(r"^([a-z]+)(.+)$")
 
@@ -69,6 +70,7 @@ def load_data(directory):
                 row["Regions"] = s.get("regions")
                 row["Colours"] = s.get("colors")
                 row["MedianArea"] = s.get("area_median")
+                row["MedianSize_mm"] = s.get("region_median_mm")
                 row["DeltaE"] = s.get("delta_e_mean")
                 row["DeltaE95"] = s.get("delta_e_p95")
                 row["Seconds"] = s.get("seconds")
@@ -129,10 +131,14 @@ else:
             st.image(row["filepath"], use_container_width=True)
             caption = (
                 f"**Colors** {row.get('Colors')} | **Smooth** {row.get('Smooth')} | "
-                f"**MinArea** {row.get('MinArea')} | **Sigma** {row.get('BoundarySigma')}"
+                f"**MinSize** {row.get('MinSize_mm')} mm | **Sigma** {row.get('BoundarySigma')}"
             )
             if "Regions" in row and pd.notna(row.get("Regions")):
-                caption += f"  \n**Regions** {int(row['Regions'])} | **Median area** {row.get('MedianArea'):.0f} px"
+                caption += f"  \n**Regions** {int(row['Regions'])}"
+                if pd.notna(row.get("MedianSize_mm")):
+                    caption += f" | **Median region** {row['MedianSize_mm']:.0f} mm"
+                else:
+                    caption += f" | **Median area** {row.get('MedianArea'):.0f} px"
                 if pd.notna(row.get("DeltaE")):
                     caption += f" | **dE** {row['DeltaE']:.1f}"
                 if pd.notna(row.get("Colours")) and int(row["Colours"]) != row.get("Colors"):

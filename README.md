@@ -37,7 +37,7 @@ Outputs land in `results/GS1/runs/<params>/`.
 1. **Edge-preserving smoothing** (mean shift). Flattens texture, noise and JPEG block artefacts into locally constant patches while keeping real edges. This is what stops region boundaries from following noise. Big photos are smoothed at `--work_width` and upsampled, so this step takes a few seconds regardless of input size.
 2. **Palette fit + quantisation.** KMeans in CIELAB on the smoothed image. Any two palette colours closer than `--min_palette_delta_e` are merged, since a painter could not tell them apart, and the freed slot is re-spent by splitting the cluster with the largest colour error. Every pixel is then assigned its nearest palette colour. The palette is sorted dark to light.
 3. **Graph-cut relabelling.** Nearest-colour assignment decides each pixel on its own, so textured areas come out as speckle. A graph cut (Potts model, alpha-expansion) re-chooses the labels to minimise colour error plus `--gc_lambda` per pixel of region boundary. Speckle whose colour gain is smaller than its boundary cost dissolves into its surroundings, wiggly edges straighten, and real colour edges stay put.
-4. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width` are reassigned, and every region smaller than `--min_area` is merged into the adjacent region with the closest colour. Every remaining region is big enough to paint.
+4. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width_mm` are reassigned, and every region smaller than a `--min_size_mm` square is merged into the adjacent region with the closest colour. Both limits are millimetres on the printed sheet, converted using the print width, so every remaining region is big enough to paint at the size you print.
 5. **Sheet generation** (with `--save`). Each region's outline is traced as a simplified polygon, its number is placed at the point farthest from any edge and sized to fit, and the result is written as labeled PNGs and SVGs.
 
 Numbers on the sheet match the colour sheet: region number *n* is palette row *n*.
@@ -79,10 +79,10 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--outdir` | `results/GS1` | | Output folder. Each run goes in `<outdir>/runs/<params>/`. |
 | `--colors` | `50` | yes | Number of palette colours (2 to 255). |
 | `--smooth` | `22` | yes | Mean-shift colour radius. Higher merges more texture into flat patches; `0` disables smoothing. Try 10 to 40. |
-| `--min_area` | `150` | yes | Minimum region area in pixels. Smaller regions are merged into their closest-coloured neighbour. |
+| `--min_size_mm` | `10` | yes | Smallest region on the printed sheet, as the side of a square of equal area in mm. Smaller regions are merged into their closest-coloured neighbour. |
 | `--gc_lambda` | `8` | yes | Graph-cut boundary cost in delta E per boundary pixel. Higher dissolves more speckle and straightens edges; `0` disables the graph cut. Try 4 to 16. |
 | `--boundary_sigma` | `1.5` | yes | Blur radius (px) used to round off region edges. `0` disables. |
-| `--min_width` | `3` | yes | Minimum region width in pixels. Narrower parts are reassigned to the nearest neighbour. |
+| `--min_width_mm` | `2` | yes | Narrowest part of any region on the printed sheet, in mm. Narrower parts are reassigned to the nearest neighbour. |
 | `--spatial_radius` | auto (1% of working width) | | Mean-shift spatial window in px. Larger is flatter and slower. |
 | `--work_width` | `1400` | | Smoothing runs at this width when the photo is wider, then the flat result is upsampled. Keeps run time bounded on big photos. `0` forces full resolution. |
 | `--gc_cycles` | `1` | | Graph-cut passes over the palette. The first pass does nearly all the work; a second changes well under 1% of pixels. |
@@ -90,7 +90,8 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--skin-boost` | off | | Oversample light skin tones and seed skin colours into the palette. Use for portraits. |
 | `--label_scale_factor` | `2` | | Upscale factor for the labeled PNGs. |
 | `--border` | `50,50,50` | | RGB outline colour. |
-| `--print_width_cm` | `70` | | Physical width written into the SVGs so they print to size. `0` to omit. |
+| `--print_width_cm` | `70` | | Width of the printed sheet. Sets the pixels-per-mm scale that the `_mm` parameters, the number sizes and the SVG page size are derived from. |
+| `--paper` | | | Paper preset (`a5` to `a0`, `letter`, `tabloid`) that sets the print width from the image orientation: a portrait photo fills the short side. Overrides `--print_width_cm`. |
 | `--seed` | `0` | | Random seed for palette fitting. Same seed, same palette. |
 | `--save` | off | | Write the colour sheet, labeled PNGs and SVGs. Without it only the quantised preview is written. |
 | `--debug` | off | | Verbose logging plus the smoothed, raw-quantised, graph-cut and palette-joins images. |
@@ -99,6 +100,10 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--preview` | off | | Process a small square crop at a chosen point. |
 | `--preview_crop` | `0.2` | | Fraction of image area kept by `--preview`. |
 | `--preview_center` | `0.5,0.33` | | Centre of the preview crop as `X,Y` fractions. |
+
+### Print size and paintability
+
+Everything that decides whether a region can be painted is set in millimetres on the printed sheet and converted to pixels for each run: `--min_size_mm`, `--min_width_mm`, the number height (2 to 7 mm) and the outline width (0.2 mm). The scale is pixels per mm = image width / print width, from `--print_width_cm` or `--paper`. The same photo at `--paper a4` therefore gets far fewer, larger regions than at 70 cm, because a 10 mm patch covers many more pixels on A4. Each run's stats record `px_per_mm` and the pixel values used, the summary reports region sizes in mm, and the run name ends in `pw<cm>` so runs at different print sizes never collide. Crops (`--grid-crop`, `--preview`) keep the full image's scale, so their region sizes match the final run.
 
 ### Output files (per run)
 
@@ -121,11 +126,11 @@ Delta E 2000 is the perceptual colour difference between a pixel in the photo an
 
 ### Tuning guide
 
-- **Too many small fiddly regions**: raise `--smooth` first, then `--min_area`.
-- **Textured areas look like camouflage** (rocks, foliage, fabric broken into same-sized blobs): `--min_area` is the main lever; on a 2 MP photo 1000 px is a sensible floor. Then raise `--gc_lambda` for cleaner, less wiggly region shapes. Lower `--gc_lambda` (or `0`) if small real features are being swallowed.
+- **Too many small fiddly regions**: raise `--smooth` first, then `--min_size_mm`.
+- **Textured areas look like camouflage** (rocks, foliage, fabric broken into same-sized blobs): `--min_size_mm` is the main lever; 15 to 20 mm turns rock and foliage texture into shapes that read at arm's length. Then raise `--gc_lambda` for cleaner, less wiggly region shapes. Lower `--gc_lambda` (or `0`) if small real features are being swallowed.
 - **Real edges are disappearing** (a jawline merges into the background): lower `--smooth`, or lower `--spatial_radius`.
 - **Edges look jagged**: raise `--boundary_sigma`. Lower it if fine detail is being rounded away.
-- **Regions with no number**: they are too narrow for a digit. Raise `--min_width` or `--min_area`.
+- **Regions with no number**: they are too narrow for a 2 mm digit. Raise `--min_width_mm` or `--min_size_mm`.
 - **A face is getting too few colours**: add `--skin-boost`.
 - **Palette banding in gradients** (sky split into a few flat bands, bright stripes in the heatmap): this is inherent to a fixed palette; more `--colors` makes the bands finer, and `--min_palette_delta_e` stops the extra colours being wasted on near-duplicates elsewhere.
 - **Palette comes out shorter than `--colors`**: the image does not contain that many distinguishable colours at the current smoothing. Lower `--min_palette_delta_e` if you want them anyway.
@@ -135,7 +140,7 @@ Delta E 2000 is the perceptual colour difference between a pixel in the photo an
 ```bash
 # 12 configurations on the centre quarter of the image, a couple of seconds each
 python -m paint_by_numbers --input photo.jpg --grid-crop 0.25 \
-    --colors 30 50 --smooth 15 22 30 --min_area 100 150
+    --colors 30 50 --smooth 15 22 30 --min_size_mm 8 12
 
 # Same idea but around a specific point (faces are usually in the top third)
 python -m paint_by_numbers --input photo.jpg --preview --preview_crop 0.3 --preview_center 0.5,0.3
@@ -162,4 +167,4 @@ python tools/divider.py -i results/GS1/runs/<params>/labeled_outline_<params>.pn
 1. **Fast grid search** -- Run with `--grid-crop 0.25` and a few values per parameter.
 2. **Browse results** -- Use the Streamlit explorer to compare outputs and region counts.
 3. **Full run** -- Re-run the chosen parameters on the full image with `--save`.
-4. **Print** -- Print the SVG at canvas size, or run `tools/divider.py` on the outline PNG to split it into A4 pages.
+4. **Print** -- The SVG already has the physical size you chose (`--print_width_cm` or `--paper`), so print it at 100%. For a large sheet, run `tools/divider.py` on the outline PNG to split it into A4 pages.

@@ -4,9 +4,11 @@ import logging
 
 import numpy as np
 
-from paint_by_numbers.labeling import MIN_LABEL_RADIUS, number_font_size
+from paint_by_numbers.labeling import label_fits, number_font_size
 
 logger = logging.getLogger(__name__)
+
+STROKE_MM = 0.2  # printed outline width
 
 
 def _hex(rgb) -> str:
@@ -29,10 +31,9 @@ def write_svg(
     geoms: list,
     numbers: np.ndarray,
     *,
+    px_per_mm: float,
     fills_rgb=None,
     border_rgb=(50, 50, 50),
-    stroke_width: float = 0.6,
-    print_width_cm: float = None,
 ) -> None:
     """Write an SVG with optional colour fills, region outlines and numbers.
 
@@ -42,16 +43,14 @@ def write_svg(
     width_px, height_px : native image size; becomes the viewBox
     geoms          : RegionGeometry list from labeling.analyze_regions
     numbers        : (n,) 1-based paint number per region
+    px_per_mm      : print scale; sets the physical page size, outline width and number sizes
     fills_rgb      : (n, 3) uint8 fill colour per region, or None for outline only
     border_rgb     : outline colour
-    stroke_width   : outline width in viewBox px
-    print_width_cm : if given, sets the physical width so the file prints to size
     """
-    size_attr = ""
-    if print_width_cm:
-        w_mm = print_width_cm * 10.0
-        h_mm = w_mm * height_px / width_px
-        size_attr = f' width="{w_mm:.1f}mm" height="{h_mm:.1f}mm"'
+    w_mm = width_px / px_per_mm
+    h_mm = height_px / px_per_mm
+    size_attr = f' width="{w_mm:.1f}mm" height="{h_mm:.1f}mm"'
+    stroke_width = STROKE_MM * px_per_mm
 
     with open(path, "w", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
@@ -67,7 +66,7 @@ def write_svg(
             f.write("</g>\n")
 
         f.write(f'<g id="outlines" fill="none" stroke="{_hex(border_rgb)}" '
-                f'stroke-width="{stroke_width}" stroke-linejoin="round">\n')
+                f'stroke-width="{stroke_width:.2f}" stroke-linejoin="round">\n')
         for g in geoms:
             d = _path_d(g.outlines)
             if d:
@@ -77,9 +76,9 @@ def write_svg(
         f.write('<g id="numbers" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" '
                 'font-weight="bold" text-anchor="middle" fill="#000000">\n')
         for g, n in zip(geoms, numbers):
-            if g.radius < MIN_LABEL_RADIUS:
+            if not label_fits(g.radius, px_per_mm):
                 continue
-            fs = number_font_size(g.radius)
+            fs = number_font_size(g.radius, px_per_mm)
             x, y = g.pole
             f.write(f'<text x="{x:.1f}" y="{y + 0.36 * fs:.1f}" font-size="{fs:.1f}">{int(n)}</text>\n')
         f.write("</g>\n</svg>\n")

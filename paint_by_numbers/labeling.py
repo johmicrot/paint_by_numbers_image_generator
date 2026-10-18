@@ -20,10 +20,10 @@ from paint_by_numbers.utils import load_font
 
 logger = logging.getLogger(__name__)
 
-MIN_FONT_PX = 5.0        # smallest number height, in native image pixels
-MAX_FONT_PX = 20.0
-MIN_LABEL_RADIUS = 2.0   # regions whose inscribed radius is below this get no number
-FONT_PER_RADIUS = 1.3    # font size = inscribed radius * this
+MIN_FONT_MM = 2.0          # smallest printed number height
+MAX_FONT_MM = 7.0
+MIN_LABEL_RADIUS_MM = 1.0  # regions whose inscribed radius is below this get no number
+FONT_PER_RADIUS = 1.3      # font size = inscribed radius * this
 
 
 @dataclass
@@ -78,9 +78,15 @@ def analyze_regions(comp: np.ndarray, n_regions: int, simplify_eps: float = 0.75
     return geoms
 
 
-def number_font_size(radius: float) -> float:
-    """Font size in native px for a region with inscribed radius *radius*."""
-    return float(np.clip(radius * FONT_PER_RADIUS, MIN_FONT_PX, MAX_FONT_PX))
+def number_font_size(radius: float, px_per_mm: float) -> float:
+    """Font size in native px for a region with inscribed radius *radius* px,
+    clamped so the printed number is between MIN_FONT_MM and MAX_FONT_MM tall."""
+    return float(np.clip(radius * FONT_PER_RADIUS, MIN_FONT_MM * px_per_mm, MAX_FONT_MM * px_per_mm))
+
+
+def label_fits(radius: float, px_per_mm: float) -> bool:
+    """Whether a region with inscribed radius *radius* px can hold a legible number."""
+    return radius >= MIN_LABEL_RADIUS_MM * px_per_mm
 
 
 def _draw_centered(draw: ImageDraw.ImageDraw, xy, text: str, font) -> None:
@@ -99,9 +105,12 @@ def render_labeled_rasters(
     output_dir: str,
     param_str: str,
     scale: float = 2.0,
+    *,
+    px_per_mm: float,
 ) -> int:
     """Write labeled_{param}.png (colour fill) and labeled_outline_{param}.png (white).
 
+    *px_per_mm* is the print scale; it sets the number sizes.
     Returns the number of regions too small to receive a number.
     """
     h, w = quantized_rgb.shape[:2]
@@ -123,10 +132,10 @@ def render_labeled_rasters(
                 draw.line(xy, fill=border, width=line_w, joint="curve")
         skipped = 0
         for g, n in zip(geoms, numbers):
-            if g.radius < MIN_LABEL_RADIUS:
+            if not label_fits(g.radius, px_per_mm):
                 skipped += 1
                 continue
-            fs = int(round(number_font_size(g.radius) * scale))
+            fs = int(round(number_font_size(g.radius, px_per_mm) * scale))
             if fs not in fonts:
                 fonts[fs] = load_font(fs)
             _draw_centered(draw, (g.pole[0] * scale, g.pole[1] * scale), str(int(n)), fonts[fs])
