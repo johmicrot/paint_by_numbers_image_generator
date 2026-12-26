@@ -129,6 +129,10 @@ def parse_arguments():
                         "more paints go to the subject.")
     p.add_argument("--label_scale_factor", type=float, default=2,
                    help="Upscale factor for the labeled PNG outputs.")
+    p.add_argument("--small_number_mm", type=float, default=1.3,
+                   help="Smallest number height. A region too small for a 2 mm number gets the largest "
+                        "size down to this one that fits inside it. 0 restores the old rule: every "
+                        "number at least 2 mm, and none in regions under 2 mm across.")
     p.add_argument("--border", default="50,50,50",
                    help="RGB outline colour, e.g. '50,50,50'.")
     p.add_argument("--seed", type=int, default=0,
@@ -174,6 +178,8 @@ def main():
     if any(c < 2 or c > 255 for c in args.colors):
         raise SystemExit("Error: --colors values must be between 2 and 255")
 
+    if args.small_number_mm < 0:
+        raise SystemExit("Error: --small_number_mm must be 0 or more")
     if any(w <= 0 for w in args.focus_weight):
         raise SystemExit("Error: --focus_weight must be positive")
     if any(v <= 0 for v in args.focus_min_size_mm + args.focus_min_width_mm):
@@ -260,6 +266,7 @@ def main():
             debug=args.debug,
             no_cache=args.no_cache,
             label_scale_factor=args.label_scale_factor,
+            small_number_mm=args.small_number_mm,
             border_color=border_color,
             seed=args.seed,
             run_index=i,

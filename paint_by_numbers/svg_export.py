@@ -4,8 +4,6 @@ import logging
 
 import numpy as np
 
-from paint_by_numbers.labeling import label_fits, number_font_size
-
 logger = logging.getLogger(__name__)
 
 STROKE_MM = 0.2  # printed outline width
@@ -41,9 +39,9 @@ def write_svg(
     ----------
     path           : output file
     width_px, height_px : native image size; becomes the viewBox
-    geoms          : RegionGeometry list from labeling.analyze_regions
+    geoms          : RegionGeometry list from labeling.analyze_regions, numbers placed by place_numbers
     numbers        : (n,) 1-based paint number per region
-    px_per_mm      : print scale; sets the physical page size, outline width and number sizes
+    px_per_mm      : print scale; sets the physical page size and outline width
     fills_rgb      : (n, 3) uint8 fill colour per region, or None for outline only
     border_rgb     : outline colour
     """
@@ -76,10 +74,10 @@ def write_svg(
         f.write('<g id="numbers" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" '
                 'font-weight="bold" text-anchor="middle" fill="#000000">\n')
         for g, n in zip(geoms, numbers):
-            if not label_fits(g.radius, px_per_mm):
+            fs = g.number_size
+            if fs <= 0:
                 continue
-            fs = number_font_size(g.radius, px_per_mm)
-            x, y = g.pole
+            x, y = g.number_xy
             f.write(f'<text x="{x:.1f}" y="{y + 0.36 * fs:.1f}" font-size="{fs:.1f}">{int(n)}</text>\n')
         f.write("</g>\n</svg>\n")
 

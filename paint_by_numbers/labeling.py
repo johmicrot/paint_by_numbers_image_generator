@@ -2,7 +2,8 @@
 
 Numbers are placed at each region's pole of inaccessibility, the point
 farthest from any boundary, and sized by the radius of the circle that fits
-there. Outlines are traced once as simplified polygons and shared by the
+there. A region too small for that gets a smaller number, fitted to its shape,
+so every region on the sheet says which paint it takes. Outlines are traced once as simplified polygons and shared by the
 raster and SVG outputs so both show the same lines.
 """
 
@@ -20,19 +21,25 @@ from paint_by_numbers.utils import load_font
 
 logger = logging.getLogger(__name__)
 
-MIN_FONT_MM = 2.0          # smallest printed number height
+MIN_FONT_MM = 2.0          # smallest regular printed number height
 MAX_FONT_MM = 7.0
-MIN_LABEL_RADIUS_MM = 1.0  # regions whose inscribed radius is below this get no number
+MIN_LABEL_RADIUS_MM = 1.0  # regions whose inscribed radius is below this are too narrow for MIN_FONT_MM
+SMALL_FONT_MM = 1.3        # smallest number height used to make a number fit a small region
+LABEL_MARGIN_MM = 0.1      # clearance between a fitted number and its region's outline
+FIT_STEPS = 5              # sizes tried between MIN_FONT_MM and the smallest
+FIT_GRID_PX_PER_MM = 10.0  # numbers are fitted on a grid at least this fine
 FONT_PER_RADIUS = 1.3      # font size = inscribed radius * this
 
 
 @dataclass
 class RegionGeometry:
-    """Outline polygons and number anchor for one region (native pixel coords)."""
+    """Outline polygons and number placement for one region (native pixel coords)."""
     outlines: list = field(default_factory=list)   # list of (n, 2) float32 xy arrays
     pole: tuple = (0.0, 0.0)                        # (x, y)
     radius: float = 0.0                             # inscribed circle radius
     area: int = 0
+    number_xy: tuple = (0.0, 0.0)                   # centre of the number, set by place_numbers
+    number_size: float = 0.0                        # font size in px; 0 = no number
 
 
 def analyze_regions(comp: np.ndarray, n_regions: int, simplify_eps: float = 0.75) -> list:
@@ -78,15 +85,91 @@ def analyze_regions(comp: np.ndarray, n_regions: int, simplify_eps: float = 0.75
     return geoms
 
 
-def number_font_size(radius: float, px_per_mm: float) -> float:
-    """Font size in native px for a region with inscribed radius *radius* px,
-    clamped so the printed number is between MIN_FONT_MM and MAX_FONT_MM tall."""
-    return float(np.clip(radius * FONT_PER_RADIUS, MIN_FONT_MM * px_per_mm, MAX_FONT_MM * px_per_mm))
+def _text_box_em(text: str) -> tuple:
+    """(width, height) of the drawn glyphs of *text*, as fractions of the font size."""
+    if text not in _TEXT_BOX_CACHE:
+        try:
+            l, t, r, b = load_font(200).getbbox(text)
+            _TEXT_BOX_CACHE[text] = ((r - l) / 200.0, (b - t) / 200.0)
+        except (AttributeError, ValueError, TypeError):   # bitmap fallback font
+            _TEXT_BOX_CACHE[text] = (0.7 * len(text), 0.73)
+    return _TEXT_BOX_CACHE[text]
 
 
-def label_fits(radius: float, px_per_mm: float) -> bool:
-    """Whether a region with inscribed radius *radius* px can hold a legible number."""
-    return radius >= MIN_LABEL_RADIUS_MM * px_per_mm
+_TEXT_BOX_CACHE: dict = {}
+
+
+def _best_box_centre(mask: np.ndarray, depth: np.ndarray, box_w: float, box_h: float):
+    """Where a box_w x box_h box (px) centred in *mask* covers the most of it.
+
+    Returns ((x, y) centre in mask coordinates, fits) where *fits* says the box
+    lies entirely inside the mask. Among equally good spots the one deepest
+    inside the region (largest *depth*) wins.
+    """
+    kw, kh = max(1, int(np.ceil(box_w))), max(1, int(np.ceil(box_h)))
+    cover = cv2.boxFilter(mask.astype(np.float32), -1, (kw, kh), normalize=True, borderType=cv2.BORDER_CONSTANT)
+    best = float(cover.max())
+    y, x = np.unravel_index(int(np.where(cover >= best - 1e-6, depth, -1.0).argmax()), cover.shape)
+    # the filter's anchor is at (k // 2); the box centre sits k / 2 from its first pixel
+    return (x - kw // 2 + kw / 2.0, y - kh // 2 + kh / 2.0), best >= 1.0 - 1e-6
+
+
+def place_numbers(
+    comp: np.ndarray, geoms: list, numbers: np.ndarray, px_per_mm: float,
+    small_number_mm: float = SMALL_FONT_MM,
+) -> dict:
+    """Choose where each region's number goes and how tall it is.
+
+    Sets ``number_xy`` and ``number_size`` (native px, 0 = no number) on every
+    geometry. A region with room keeps the simple rule: the number sits at the
+    pole, FONT_PER_RADIUS times the inscribed radius tall, at most MAX_FONT_MM.
+    A region too small for a MIN_FONT_MM number that way gets the largest size
+    between *small_number_mm* and MIN_FONT_MM whose text box, plus a margin,
+    lies entirely inside the region, at the spot where it fits deepest. If even
+    the smallest size does not fit, it goes where it covers the most of its own
+    region, so it spills as little as possible onto the neighbours.
+
+    With *small_number_mm* = 0 every number sits at the pole and regions with an
+    inscribed radius under MIN_LABEL_RADIUS_MM get none.
+
+    Returns counts: ``small`` numbers below MIN_FONT_MM, ``spilling`` numbers
+    that do not fit inside their region, ``unlabeled`` regions with no number.
+    """
+    counts = {"small": 0, "spilling": 0, "unlabeled": 0}
+    min_px, max_px = MIN_FONT_MM * px_per_mm, MAX_FONT_MM * px_per_mm
+    for g in geoms:
+        g.number_xy = g.pole
+        g.number_size = float(np.clip(g.radius * FONT_PER_RADIUS, min_px, max_px))
+    if small_number_mm <= 0:
+        for g in geoms:
+            if g.radius < MIN_LABEL_RADIUS_MM * px_per_mm:
+                g.number_size = 0.0
+                counts["unlabeled"] += 1
+        return counts
+
+    small_px = min(small_number_mm, MIN_FONT_MM) * px_per_mm
+    sizes = np.geomspace(min_px, small_px, FIT_STEPS) if small_px < min_px else [min_px]
+    margin = 2.0 * LABEL_MARGIN_MM * px_per_mm
+    up = max(1, int(np.ceil(FIT_GRID_PX_PER_MM / px_per_mm)))   # fit on a finer grid for small images
+    objs = ndi.find_objects(comp + 1, max_label=len(geoms))
+    for rid, (g, n, sl) in enumerate(zip(geoms, numbers, objs)):
+        if sl is None or g.radius * FONT_PER_RADIUS >= min_px:
+            continue
+        ys, xs = sl
+        mask = np.pad(comp[sl] == rid, 1).astype(np.uint8)
+        if up > 1:
+            mask = cv2.resize(mask, None, fx=up, fy=up, interpolation=cv2.INTER_NEAREST)
+        depth = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+        w_em, h_em = _text_box_em(str(int(n)))
+        for size in sizes:
+            centre, fits = _best_box_centre(mask, depth, (w_em * size + margin) * up, (h_em * size + margin) * up)
+            if fits:
+                break
+        g.number_size = float(size)
+        g.number_xy = (xs.start - 1 + centre[0] / up, ys.start - 1 + centre[1] / up)
+        counts["small"] += size < min_px - 1e-6
+        counts["spilling"] += not fits
+    return counts
 
 
 def _draw_centered(draw: ImageDraw.ImageDraw, xy, text: str, font) -> None:
@@ -105,13 +188,10 @@ def render_labeled_rasters(
     output_dir: str,
     param_str: str,
     scale: float = 2.0,
-    *,
-    px_per_mm: float,
-) -> int:
+) -> None:
     """Write labeled_{param}.png (colour fill) and labeled_outline_{param}.png (white).
 
-    *px_per_mm* is the print scale; it sets the number sizes.
-    Returns the number of regions too small to receive a number.
+    Numbers are drawn where place_numbers put them.
     """
     h, w = quantized_rgb.shape[:2]
     size = (int(round(w * scale)), int(round(h * scale)))
@@ -122,7 +202,6 @@ def render_labeled_rasters(
     white = Image.new("RGB", size, "white")
 
     fonts = {}
-    skipped = 0
     for img in (colored, white):
         draw = ImageDraw.Draw(img)
         for g in geoms:
@@ -130,17 +209,14 @@ def render_labeled_rasters(
                 xy = [(float(x) * scale, float(y) * scale) for x, y in pts]
                 xy.append(xy[0])
                 draw.line(xy, fill=border, width=line_w, joint="curve")
-        skipped = 0
         for g, n in zip(geoms, numbers):
-            if not label_fits(g.radius, px_per_mm):
-                skipped += 1
+            if g.number_size <= 0:
                 continue
-            fs = int(round(number_font_size(g.radius, px_per_mm) * scale))
+            fs = int(round(g.number_size * scale))
             if fs not in fonts:
                 fonts[fs] = load_font(fs)
-            _draw_centered(draw, (g.pole[0] * scale, g.pole[1] * scale), str(int(n)), fonts[fs])
+            _draw_centered(draw, (g.number_xy[0] * scale, g.number_xy[1] * scale), str(int(n)), fonts[fs])
 
     os.makedirs(output_dir, exist_ok=True)
     colored.save(os.path.join(output_dir, f"labeled_{param_str}.png"))
     white.save(os.path.join(output_dir, f"labeled_outline_{param_str}.png"))
-    return skipped

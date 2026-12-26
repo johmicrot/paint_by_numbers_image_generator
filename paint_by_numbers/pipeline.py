@@ -21,7 +21,7 @@ from paint_by_numbers.diagnostics import render_palette_joins
 from paint_by_numbers.fidelity import delta_e_map, fidelity_stats, render_heatmap
 from paint_by_numbers.focus import focus_tag
 from paint_by_numbers.graphcut import potts_labels
-from paint_by_numbers.labeling import analyze_regions, render_labeled_rasters
+from paint_by_numbers.labeling import analyze_regions, place_numbers, render_labeled_rasters
 from paint_by_numbers.palette import create_color_palette
 from paint_by_numbers.regions import (
     absorb_small_regions,
@@ -65,6 +65,7 @@ def run_single_config(
     debug: bool = False,
     no_cache: bool = False,
     label_scale_factor: float = 2.0,
+    small_number_mm: float = 1.3,
     border_color=None,
     seed: int = 0,
     run_index: int = 0,
@@ -296,13 +297,11 @@ def run_single_config(
 
     geoms = analyze_regions(comp, n_regions)
     numbers = comp_color + 1
+    placed = place_numbers(comp, geoms, numbers, px_per_mm, small_number_mm)
     logger.info("Region geometry done (%.2fs)", time.time() - t0)
 
     t0 = time.time()
-    skipped = render_labeled_rasters(
-        quantized, geoms, numbers, border_color, run_dir, param_str, scale=label_scale_factor,
-        px_per_mm=px_per_mm,
-    )
+    render_labeled_rasters(quantized, geoms, numbers, border_color, run_dir, param_str, scale=label_scale_factor)
     h, w = idx.shape
     write_svg(os.path.join(run_dir, f"pbn_outline_{param_str}.svg"), w, h, geoms, numbers,
               px_per_mm=px_per_mm, border_rgb=border_color)
@@ -310,11 +309,16 @@ def run_single_config(
               px_per_mm=px_per_mm, fills_rgb=centers_rgb[comp_color], border_rgb=border_color)
     logger.info("Labeled rasters + SVGs done (%.2fs)", time.time() - t0)
 
-    if skipped:
-        limits = "--focus_min_width_mm or --focus_min_size_mm" if fine_focus is not None else "--min_width_mm or --min_size_mm"
+    limits = "--focus_min_width_mm or --focus_min_size_mm" if fine_focus is not None else "--min_width_mm or --min_size_mm"
+    if placed["small"]:
+        logger.info("%d number(s) are smaller than 2 mm to fit their region; %d of them still do not fit and "
+                    "touch the outline. Raise %s for fewer of them", placed["small"], placed["spilling"], limits)
+    if placed["unlabeled"]:
         logger.warning("%d region(s) too narrow to receive a number (inscribed radius under 1 mm); "
-                       "raise %s to remove them", skipped, limits)
-    stats["unlabeled_regions"] = int(skipped)
+                       "raise %s to remove them", placed["unlabeled"], limits)
+    stats["small_numbers"] = int(placed["small"])
+    stats["numbers_not_fitting"] = int(placed["spilling"])
+    stats["unlabeled_regions"] = int(placed["unlabeled"])
     stats["seconds"] = round(time.time() - t_run, 2)
     with open(stats_path, "w") as f:
         json.dump(stats, f, indent=2)

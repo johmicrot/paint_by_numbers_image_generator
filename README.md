@@ -38,7 +38,7 @@ Outputs land in `results/GS1/runs/<params>/`.
 2. **Palette fit + quantisation.** KMeans in CIELAB on the smoothed image. Any two palette colours closer than `--min_palette_delta_e` are merged, since a painter could not tell them apart, and the freed slot is re-spent by splitting the cluster with the largest colour error. Every pixel is then assigned its nearest palette colour. The palette is sorted dark to light. Pixels inside a `--focus` box count `--focus_weight` times in this step, which moves paints from the background to the subject.
 3. **Graph-cut relabelling.** Nearest-colour assignment decides each pixel on its own, so textured areas come out as speckle. A graph cut (Potts model, alpha-expansion) re-chooses the labels to minimise colour error plus `--gc_lambda` per pixel of region boundary. Speckle whose colour gain is smaller than its boundary cost dissolves into its surroundings, wiggly edges straighten, and real colour edges stay put.
 4. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width_mm` are reassigned, and every region smaller than a `--min_size_mm` square is merged into the adjacent region with the closest colour. Both limits are millimetres on the printed sheet, converted using the print width, so every remaining region is big enough to paint at the size you print. Inside a `--focus` box the smaller `--focus_min_size_mm` and `--focus_min_width_mm` apply instead, so eyes and noses keep their shape.
-5. **Sheet generation** (with `--save`). Each region's outline is traced as a simplified polygon, its number is placed at the point farthest from any edge and sized to fit, and the result is written as labeled PNGs and SVGs.
+5. **Sheet generation** (with `--save`). Each region's outline is traced as a simplified polygon, its number is placed at the point farthest from any edge and sized to fit. A region too small for a 2 mm number gets the largest number down to `--small_number_mm` whose text fits inside it, placed where it fits best. The result is written as labeled PNGs and SVGs.
 
 Numbers on the sheet match the colour sheet: region number *n* is palette row *n*.
 
@@ -94,6 +94,7 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--focus` | | | One or more boxes around the subject as `X0,Y0,X1,Y1` (left, top, right, bottom), in fractions of the full image or in pixels. Without it the palette is unweighted. |
 | `--skin-boost` | off | | Oversample light skin tones and seed skin colours into the palette. Use for portraits. |
 | `--label_scale_factor` | `2` | | Upscale factor for the labeled PNGs. |
+| `--small_number_mm` | `1.3` | | Smallest number height. A region too small for a 2 mm number gets the largest size down to this one that fits inside it. `0` restores the old rule: every number at least 2 mm, and none in regions under 2 mm across. |
 | `--border` | `50,50,50` | | RGB outline colour. |
 | `--print_width_cm` | `70` | | Width of the printed sheet. Sets the pixels-per-mm scale that the `_mm` parameters, the number sizes and the SVG page size are derived from. |
 | `--paper` | | | Paper preset (`a5` to `a0`, `letter`, `tabloid`) that sets the print width from the image orientation: a portrait photo fills the short side. Overrides `--print_width_cm`. |
@@ -108,7 +109,7 @@ Grid parameters accept one or more space-separated values; every combination is 
 
 ### Print size and paintability
 
-Everything that decides whether a region can be painted is set in millimetres on the printed sheet and converted to pixels for each run: `--min_size_mm`, `--min_width_mm`, the number height (2 to 7 mm) and the outline width (0.2 mm). The scale is pixels per mm = image width / print width, from `--print_width_cm` or `--paper`. The same photo at `--paper a4` therefore gets far fewer, larger regions than at 70 cm, because a 10 mm patch covers many more pixels on A4. Each run's stats record `px_per_mm` and the pixel values used, the summary reports region sizes in mm, and the run name ends in `pw<cm>` so runs at different print sizes never collide. Crops (`--grid-crop`, `--preview`) keep the full image's scale, so their region sizes match the final run.
+Everything that decides whether a region can be painted is set in millimetres on the printed sheet and converted to pixels for each run: `--min_size_mm`, `--min_width_mm`, the number height (2 to 7 mm, down to `--small_number_mm` where a region is too small for that) and the outline width (0.2 mm). The scale is pixels per mm = image width / print width, from `--print_width_cm` or `--paper`. The same photo at `--paper a4` therefore gets far fewer, larger regions than at 70 cm, because a 10 mm patch covers many more pixels on A4. Each run's stats record `px_per_mm` and the pixel values used, the summary reports region sizes in mm, and the run name ends in `pw<cm>` so runs at different print sizes never collide. Crops (`--grid-crop`, `--preview`) keep the full image's scale, so their region sizes match the final run.
 
 ### Focus region
 
@@ -149,7 +150,8 @@ Delta E 2000 is the perceptual colour difference between a pixel in the photo an
 - **Textured areas look like camouflage** (rocks, foliage, fabric broken into same-sized blobs): `--min_size_mm` is the main lever; 15 to 20 mm turns rock and foliage texture into shapes that read at arm's length. Then raise `--gc_lambda` for cleaner, less wiggly region shapes. Lower `--gc_lambda` (or `0`) if small real features are being swallowed.
 - **Real edges are disappearing** (a jawline merges into the background): lower `--smooth`, or lower `--spatial_radius`.
 - **Edges look jagged**: raise `--boundary_sigma`. Lower it if fine detail is being rounded away.
-- **Regions with no number**: they are too narrow for a 2 mm digit. Raise `--min_width_mm` or `--min_size_mm`.
+- **Numbers touch the outlines**: the region is smaller than its number even at `--small_number_mm`. The run log and `numbers_not_fitting` in the stats say how many. Raise `--min_width_mm` or `--min_size_mm` (inside a focus box, the two focus limits); a 1 mm wide region cannot hold a number at all.
+- **Small numbers look rough**: print the SVG, or raise `--label_scale_factor` so the PNG sheet reaches the printer's resolution (about 24 px per mm for 600 dpi).
 - **A face is getting too few colours**: put a `--focus` box around it, or add `--skin-boost` for light skin.
 - **Eyes and noses still lose their shape** with `--focus`: the detail is narrower than the limits inside the box. Lower `--focus_min_width_mm` first, then `--focus_min_size_mm`, or print larger.
 - **Too many fiddly regions inside the focus box**: raise `--focus_min_size_mm` and `--focus_min_width_mm` towards the limits of the rest of the image.
