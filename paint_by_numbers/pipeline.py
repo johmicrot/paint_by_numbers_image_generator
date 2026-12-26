@@ -21,7 +21,7 @@ from paint_by_numbers.diagnostics import render_palette_joins
 from paint_by_numbers.fidelity import delta_e_map, fidelity_stats, render_heatmap
 from paint_by_numbers.focus import focus_tag
 from paint_by_numbers.graphcut import potts_labels
-from paint_by_numbers.labeling import analyze_regions, place_numbers, render_labeled_rasters
+from paint_by_numbers.labeling import analyze_regions, paint_labels, place_numbers, render_labeled_rasters
 from paint_by_numbers.palette import create_color_palette
 from paint_by_numbers.regions import (
     absorb_small_regions,
@@ -66,6 +66,7 @@ def run_single_config(
     no_cache: bool = False,
     label_scale_factor: float = 2.0,
     small_number_mm: float = 1.3,
+    label_style: str = "letters",
     border_color=None,
     seed: int = 0,
     run_index: int = 0,
@@ -293,19 +294,20 @@ def run_single_config(
     # ---- Full outputs: colour sheet, labeled rasters, SVGs --------------------
     t0 = time.time()
     percentages = np.bincount(idx.ravel(), minlength=n_colors) / idx.size * 100.0
-    create_color_palette(centers_rgb, percentages, run_dir, param_str)
+    paints = paint_labels(n_colors, label_style)
+    create_color_palette(centers_rgb, percentages, run_dir, param_str, paints)
 
     geoms = analyze_regions(comp, n_regions)
-    numbers = comp_color + 1
-    placed = place_numbers(comp, geoms, numbers, px_per_mm, small_number_mm)
+    labels = [paints[c] for c in comp_color]
+    placed = place_numbers(comp, geoms, labels, px_per_mm, small_number_mm)
     logger.info("Region geometry done (%.2fs)", time.time() - t0)
 
     t0 = time.time()
-    render_labeled_rasters(quantized, geoms, numbers, border_color, run_dir, param_str, scale=label_scale_factor)
+    render_labeled_rasters(quantized, geoms, labels, border_color, run_dir, param_str, scale=label_scale_factor)
     h, w = idx.shape
-    write_svg(os.path.join(run_dir, f"pbn_outline_{param_str}.svg"), w, h, geoms, numbers,
+    write_svg(os.path.join(run_dir, f"pbn_outline_{param_str}.svg"), w, h, geoms, labels,
               px_per_mm=px_per_mm, border_rgb=border_color)
-    write_svg(os.path.join(run_dir, f"pbn_color_{param_str}.svg"), w, h, geoms, numbers,
+    write_svg(os.path.join(run_dir, f"pbn_color_{param_str}.svg"), w, h, geoms, labels,
               px_per_mm=px_per_mm, fills_rgb=centers_rgb[comp_color], border_rgb=border_color)
     logger.info("Labeled rasters + SVGs done (%.2fs)", time.time() - t0)
 

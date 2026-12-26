@@ -129,6 +129,10 @@ def parse_arguments():
                         "more paints go to the subject.")
     p.add_argument("--label_scale_factor", type=float, default=2,
                    help="Upscale factor for the labeled PNG outputs.")
+    p.add_argument("--labels", choices=["letters", "numbers"], default="letters",
+                   help="How paints are labelled on the sheet and the colour sheet. letters: one "
+                        "character per paint (1 to 9, then letters), which fits small regions. "
+                        "numbers: 1, 2, 3, ...")
     p.add_argument("--small_number_mm", type=float, default=1.3,
                    help="Smallest number height. A region too small for a 2 mm number gets the largest "
                         "size down to this one that fits inside it. 0 restores the old rule: every "
@@ -267,6 +271,7 @@ def main():
             no_cache=args.no_cache,
             label_scale_factor=args.label_scale_factor,
             small_number_mm=args.small_number_mm,
+            label_style=args.labels,
             border_color=border_color,
             seed=args.seed,
             run_index=i,

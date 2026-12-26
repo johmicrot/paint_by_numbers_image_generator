@@ -27,7 +27,7 @@ def write_svg(
     width_px: int,
     height_px: int,
     geoms: list,
-    numbers: np.ndarray,
+    labels: list,
     *,
     px_per_mm: float,
     fills_rgb=None,
@@ -40,7 +40,7 @@ def write_svg(
     path           : output file
     width_px, height_px : native image size; becomes the viewBox
     geoms          : RegionGeometry list from labeling.analyze_regions, numbers placed by place_numbers
-    numbers        : (n,) 1-based paint number per region
+    labels         : paint label per region (numbers or single characters)
     px_per_mm      : print scale; sets the physical page size and outline width
     fills_rgb      : (n, 3) uint8 fill colour per region, or None for outline only
     border_rgb     : outline colour
@@ -73,12 +73,12 @@ def write_svg(
 
         f.write('<g id="numbers" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" '
                 'font-weight="bold" text-anchor="middle" fill="#000000">\n')
-        for g, n in zip(geoms, numbers):
+        for g, label in zip(geoms, labels):
             fs = g.number_size
             if fs <= 0:
                 continue
             x, y = g.number_xy
-            f.write(f'<text x="{x:.1f}" y="{y + 0.36 * fs:.1f}" font-size="{fs:.1f}">{int(n)}</text>\n')
+            f.write(f'<text x="{x:.1f}" y="{y + 0.36 * fs:.1f}" font-size="{fs:.1f}">{label}</text>\n')
         f.write("</g>\n</svg>\n")
 
     logger.info("SVG saved: %s", path)

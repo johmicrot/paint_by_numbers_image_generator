@@ -28,6 +28,26 @@ SMALL_FONT_MM = 1.3        # smallest number height used to make a number fit a 
 LABEL_MARGIN_MM = 0.1      # clearance between a fitted number and its region's outline
 FIT_STEPS = 5              # sizes tried between MIN_FONT_MM and the smallest
 FIT_GRID_PX_PER_MM = 10.0  # numbers are fitted on a grid at least this fine
+
+# One-character paint labels: 1 to 9, capitals, then lower case. Left out are
+# I, O, i, j, l and o (read as 1 or 0), lower-case letters shaped like their
+# capital, letters with a descender, and the widest letters, which fit a small
+# region no better than two digits do.
+LABEL_CHARS = "123456789" "ABCDEFGHJKLNPRSTUVXYZ" "abdefhknrt"
+
+
+def paint_labels(n_colors: int, style: str = "letters") -> list:
+    """The label of every paint, in palette order.
+
+    style "numbers" gives 1, 2, 3, ... and "letters" gives one character per
+    paint from LABEL_CHARS; paints beyond those keep their number, which no
+    other paint can have.
+    """
+    if style == "numbers":
+        return [str(i + 1) for i in range(n_colors)]
+    if style != "letters":
+        raise ValueError(f"unknown label style: {style}")
+    return [LABEL_CHARS[i] if i < len(LABEL_CHARS) else str(i + 1) for i in range(n_colors)]
 FONT_PER_RADIUS = 1.3      # font size = inscribed radius * this
 
 
@@ -115,10 +135,12 @@ def _best_box_centre(mask: np.ndarray, depth: np.ndarray, box_w: float, box_h: f
 
 
 def place_numbers(
-    comp: np.ndarray, geoms: list, numbers: np.ndarray, px_per_mm: float,
+    comp: np.ndarray, geoms: list, labels: list, px_per_mm: float,
     small_number_mm: float = SMALL_FONT_MM,
 ) -> dict:
-    """Choose where each region's number goes and how tall it is.
+    """Choose where each region's number (its paint label) goes and how tall it is.
+
+    *labels* holds the text for each region, in region order.
 
     Sets ``number_xy`` and ``number_size`` (native px, 0 = no number) on every
     geometry. A region with room keeps the simple rule: the number sits at the
@@ -152,7 +174,7 @@ def place_numbers(
     margin = 2.0 * LABEL_MARGIN_MM * px_per_mm
     up = max(1, int(np.ceil(FIT_GRID_PX_PER_MM / px_per_mm)))   # fit on a finer grid for small images
     objs = ndi.find_objects(comp + 1, max_label=len(geoms))
-    for rid, (g, n, sl) in enumerate(zip(geoms, numbers, objs)):
+    for rid, (g, label, sl) in enumerate(zip(geoms, labels, objs)):
         if sl is None or g.radius * FONT_PER_RADIUS >= min_px:
             continue
         ys, xs = sl
@@ -160,7 +182,7 @@ def place_numbers(
         if up > 1:
             mask = cv2.resize(mask, None, fx=up, fy=up, interpolation=cv2.INTER_NEAREST)
         depth = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
-        w_em, h_em = _text_box_em(str(int(n)))
+        w_em, h_em = _text_box_em(str(label))
         for size in sizes:
             centre, fits = _best_box_centre(mask, depth, (w_em * size + margin) * up, (h_em * size + margin) * up)
             if fits:
@@ -183,7 +205,7 @@ def _draw_centered(draw: ImageDraw.ImageDraw, xy, text: str, font) -> None:
 def render_labeled_rasters(
     quantized_rgb: np.ndarray,
     geoms: list,
-    numbers: np.ndarray,
+    labels: list,
     border_color,
     output_dir: str,
     param_str: str,
@@ -209,13 +231,13 @@ def render_labeled_rasters(
                 xy = [(float(x) * scale, float(y) * scale) for x, y in pts]
                 xy.append(xy[0])
                 draw.line(xy, fill=border, width=line_w, joint="curve")
-        for g, n in zip(geoms, numbers):
+        for g, label in zip(geoms, labels):
             if g.number_size <= 0:
                 continue
             fs = int(round(g.number_size * scale))
             if fs not in fonts:
                 fonts[fs] = load_font(fs)
-            _draw_centered(draw, (g.number_xy[0] * scale, g.number_xy[1] * scale), str(int(n)), fonts[fs])
+            _draw_centered(draw, (g.number_xy[0] * scale, g.number_xy[1] * scale), str(label), fonts[fs])
 
     os.makedirs(output_dir, exist_ok=True)
     colored.save(os.path.join(output_dir, f"labeled_{param_str}.png"))
