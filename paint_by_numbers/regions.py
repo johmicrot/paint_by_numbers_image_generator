@@ -36,21 +36,33 @@ def smooth_boundaries(idx: np.ndarray, n_colors: int, sigma: float) -> np.ndarra
     return best_idx
 
 
-def enforce_min_width(idx: np.ndarray, min_width: int) -> np.ndarray:
-    """Remove region parts narrower than *min_width* px.
-
-    Each colour is morphologically opened; pixels that the opening removes are
-    re-assigned to the nearest surviving pixel's colour.
-    """
+def _thin_parts(idx: np.ndarray, min_width: int) -> np.ndarray:
+    """Bool mask of the pixels in region parts narrower than *min_width* px:
+    those that a morphological opening of their colour removes."""
+    thin = np.zeros(idx.shape, dtype=bool)
     radius = int(min_width) // 2
     if radius < 1:
-        return idx
+        return thin
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
-    thin = np.zeros(idx.shape, dtype=bool)
     for k in np.unique(idx):
         mask = (idx == k).astype(np.uint8)
         opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
         thin |= (mask == 1) & (opened == 0)
+    return thin
+
+
+def enforce_min_width(
+    idx: np.ndarray, min_width: int, focus: np.ndarray = None, focus_min_width: int = None,
+) -> np.ndarray:
+    """Remove region parts narrower than *min_width* px.
+
+    Pixels in parts that are too narrow are re-assigned to the nearest
+    surviving pixel's colour. Inside the optional *focus* mask the limit is
+    *focus_min_width* instead.
+    """
+    thin = _thin_parts(idx, min_width)
+    if focus is not None:
+        thin = np.where(focus, _thin_parts(idx, focus_min_width), thin)
     if not thin.any() or thin.all():
         return idx
     nearest = ndi.distance_transform_edt(thin, return_distances=False, return_indices=True)
@@ -87,21 +99,33 @@ def adjacent_pairs(comp: np.ndarray, n_regions: int) -> np.ndarray:
     return np.stack([keys // n_regions, keys % n_regions], axis=1).astype(np.int32)
 
 
+def _too_small(comp, areas, min_area, focus, focus_min_area) -> np.ndarray:
+    """(n,) bool: regions below their area limit. A region that lies mostly
+    inside *focus* is held to *focus_min_area*, every other to *min_area*."""
+    if focus is None:
+        return areas < min_area
+    inside = np.bincount(comp.ravel(), weights=focus.ravel(), minlength=len(areas))
+    return areas < np.where(inside * 2 >= areas, focus_min_area, min_area)
+
+
 def absorb_small_regions(
     idx: np.ndarray, palette_dist: np.ndarray, min_area: int, max_iter: int = 25,
+    focus: np.ndarray = None, focus_min_area: int = None,
 ) -> np.ndarray:
     """Merge every region smaller than *min_area* px into the adjacent region
     whose palette colour is closest, preferring neighbours that are themselves
     large enough. Repeats until no small region remains.
 
     palette_dist : (K, K) perceptual distance between palette entries
+    focus        : optional (H, W) bool mask; regions lying mostly inside it
+                   only need *focus_min_area* px
     """
     idx = idx.astype(np.int32, copy=False)
-    if min_area <= 1:
+    if focus is None and min_area <= 1:
         return idx
     for it in range(max_iter):
         comp, comp_color, areas = label_regions(idx)
-        small = areas < min_area
+        small = _too_small(comp, areas, min_area, focus, focus_min_area)
         n_small = int(small.sum())
         if n_small == 0:
             logger.debug("absorb_small_regions: converged after %d iteration(s)", it)
@@ -125,9 +149,9 @@ def absorb_small_regions(
         idx = comp_color[lut][comp]
         logger.debug("absorb_small_regions: iteration %d merged %d small regions", it + 1, n_small)
 
-    _, _, areas = label_regions(idx)
-    left = int((areas < min_area).sum())
+    comp, _, areas = label_regions(idx)
+    left = int(_too_small(comp, areas, min_area, focus, focus_min_area).sum())
     if left:
-        logger.warning("absorb_small_regions: %d region(s) still below %d px after %d iterations",
-                       left, min_area, max_iter)
+        logger.warning("absorb_small_regions: %d region(s) still below the minimum area after %d iterations",
+                       left, max_iter)
     return idx

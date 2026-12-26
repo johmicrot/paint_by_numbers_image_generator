@@ -35,9 +35,9 @@ Outputs land in `results/GS1/runs/<params>/`.
 ## How it works
 
 1. **Edge-preserving smoothing** (mean shift). Flattens texture, noise and JPEG block artefacts into locally constant patches while keeping real edges. This is what stops region boundaries from following noise. Big photos are smoothed at `--work_width` and upsampled, so this step takes a few seconds regardless of input size.
-2. **Palette fit + quantisation.** KMeans in CIELAB on the smoothed image. Any two palette colours closer than `--min_palette_delta_e` are merged, since a painter could not tell them apart, and the freed slot is re-spent by splitting the cluster with the largest colour error. Every pixel is then assigned its nearest palette colour. The palette is sorted dark to light.
+2. **Palette fit + quantisation.** KMeans in CIELAB on the smoothed image. Any two palette colours closer than `--min_palette_delta_e` are merged, since a painter could not tell them apart, and the freed slot is re-spent by splitting the cluster with the largest colour error. Every pixel is then assigned its nearest palette colour. The palette is sorted dark to light. Pixels inside a `--focus` box count `--focus_weight` times in this step, which moves paints from the background to the subject.
 3. **Graph-cut relabelling.** Nearest-colour assignment decides each pixel on its own, so textured areas come out as speckle. A graph cut (Potts model, alpha-expansion) re-chooses the labels to minimise colour error plus `--gc_lambda` per pixel of region boundary. Speckle whose colour gain is smaller than its boundary cost dissolves into its surroundings, wiggly edges straighten, and real colour edges stay put.
-4. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width_mm` are reassigned, and every region smaller than a `--min_size_mm` square is merged into the adjacent region with the closest colour. Both limits are millimetres on the printed sheet, converted using the print width, so every remaining region is big enough to paint at the size you print.
+4. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width_mm` are reassigned, and every region smaller than a `--min_size_mm` square is merged into the adjacent region with the closest colour. Both limits are millimetres on the printed sheet, converted using the print width, so every remaining region is big enough to paint at the size you print. Inside a `--focus` box the smaller `--focus_min_size_mm` and `--focus_min_width_mm` apply instead, so eyes and noses keep their shape.
 5. **Sheet generation** (with `--save`). Each region's outline is traced as a simplified polygon, its number is placed at the point farthest from any edge and sized to fit, and the result is written as labeled PNGs and SVGs.
 
 Numbers on the sheet match the colour sheet: region number *n* is palette row *n*.
@@ -52,7 +52,8 @@ paint_by_numbers/           # Core Python package
 ├── cli.py                  # CLI argument parsing and grid-search loop
 ├── pipeline.py             # Single-config pipeline orchestration
 ├── smoothing.py            # Mean-shift edge-preserving smoothing
-├── color_reduction.py      # KMeans palette fit (optional skin boost) + quantisation
+├── focus.py                # Focus boxes around the subject
+├── color_reduction.py      # KMeans palette fit (optional focus / skin boost) + quantisation
 ├── regions.py              # Boundary smoothing, min width, small-region absorption
 ├── labeling.py             # Outline tracing, number placement, labeled PNGs
 ├── svg_export.py           # Outline / colour SVG sheets
@@ -83,10 +84,14 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--gc_lambda` | `8` | yes | Graph-cut boundary cost in delta E per boundary pixel. Higher dissolves more speckle and straightens edges; `0` disables the graph cut. Try 4 to 16. |
 | `--boundary_sigma` | `1.5` | yes | Blur radius (px) used to round off region edges. `0` disables. |
 | `--min_width_mm` | `2` | yes | Narrowest part of any region on the printed sheet, in mm. Narrower parts are reassigned to the nearest neighbour. |
+| `--focus_weight` | `8` | yes | How many times a pixel inside `--focus` counts when the palette is chosen. `1` has no effect. Ignored without `--focus`. |
+| `--focus_min_size_mm` | `2` | yes | Smallest region inside the `--focus` boxes, in mm. Never larger than `--min_size_mm`. |
+| `--focus_min_width_mm` | `1` | yes | Narrowest part of any region inside the `--focus` boxes, in mm. Never larger than `--min_width_mm`. |
 | `--spatial_radius` | auto (1% of working width) | | Mean-shift spatial window in px. Larger is flatter and slower. |
 | `--work_width` | `1400` | | Smoothing runs at this width when the photo is wider, then the flat result is upsampled. Keeps run time bounded on big photos. `0` forces full resolution. |
 | `--gc_cycles` | `1` | | Graph-cut passes over the palette. The first pass does nearly all the work; a second changes well under 1% of pixels. |
 | `--min_palette_delta_e` | `4.0` | | Minimum CIEDE2000 distance between any two palette colours. Closer pairs are merged and re-spent where the error is largest. If the image has fewer distinguishable colours than `--colors`, the palette comes out shorter. `0` disables. |
+| `--focus` | | | One or more boxes around the subject as `X0,Y0,X1,Y1` (left, top, right, bottom), in fractions of the full image or in pixels. Without it the palette is unweighted. |
 | `--skin-boost` | off | | Oversample light skin tones and seed skin colours into the palette. Use for portraits. |
 | `--label_scale_factor` | `2` | | Upscale factor for the labeled PNGs. |
 | `--border` | `50,50,50` | | RGB outline colour. |
@@ -105,13 +110,27 @@ Grid parameters accept one or more space-separated values; every combination is 
 
 Everything that decides whether a region can be painted is set in millimetres on the printed sheet and converted to pixels for each run: `--min_size_mm`, `--min_width_mm`, the number height (2 to 7 mm) and the outline width (0.2 mm). The scale is pixels per mm = image width / print width, from `--print_width_cm` or `--paper`. The same photo at `--paper a4` therefore gets far fewer, larger regions than at 70 cm, because a 10 mm patch covers many more pixels on A4. Each run's stats record `px_per_mm` and the pixel values used, the summary reports region sizes in mm, and the run name ends in `pw<cm>` so runs at different print sizes never collide. Crops (`--grid-crop`, `--preview`) keep the full image's scale, so their region sizes match the final run.
 
+### Focus region
+
+A face covers few pixels, so it gets few of the paints, and its eyes and nose are small enough to be merged away by the size limits. `--focus` takes a box around the subject and does two things inside it: the pixels count `--focus_weight` times when the palette is chosen, and regions may be as small as `--focus_min_size_mm` (2 mm) and as narrow as `--focus_min_width_mm` (1 mm):
+
+```bash
+# one box, as fractions of the image: left,top,right,bottom
+python -m paint_by_numbers --input images/lucky2.jpg --paper a4 --colors 40 --focus 0.38,0.17,0.70,0.55
+
+# two faces, one box each
+python -m paint_by_numbers --input images/cats.png --paper a4 --colors 40 --focus 0.07,0.12,0.45,0.34 0.50,0.03,0.90,0.29
+```
+
+The number of colours stays the same, and outside the boxes `--min_size_mm` and `--min_width_mm` apply as before. A region belongs to the box when most of it lies inside. Runs with a focus region end in `fw<weight>_fms<size>_fmw<width>_fb<id>`, where the id stands for the boxes. To compare, run the same command without `--focus`. To change only the palette, set the two focus limits to the same values as `--min_size_mm` and `--min_width_mm`.
+
 ### Output files (per run)
 
 | File | When | Contents |
 |---|---|---|
 | `quantized_<params>.png` | always | Final flat-colour image. This is what the explorer shows. |
 | `index_<params>.png`, `palette_<params>.npy` | always | Cache: 8-bit palette index map and palette colours. |
-| `stats_<params>.json` | always | Region count, final palette size and merges, smallest and median region area, colour error (mean, 95th percentile, max delta E 2000), run time. |
+| `stats_<params>.json` | always | Region count, final palette size and merges, smallest and median region area, colour error (mean, 95th percentile, max delta E 2000), run time. With `--focus` also the regions, colours used and mean colour error inside the boxes. |
 | `smoothed_<params>.png`, `quantized_raw_<params>.png`, `graphcut_<params>.png` | `--debug` | The image after each stage: smoothing, nearest-colour quantisation, graph-cut relabelling. |
 | `palette_joins_<params>.png` | `--debug` | The result with boundaries coloured by what palette separation did: red were removed (shapes joined), green were added by re-spent colours. |
 | `fidelity_<params>.png` | always | Heatmap of colour error versus the photo on a fixed 0 to 20 delta E 2000 scale, so runs compare directly. |
@@ -131,7 +150,9 @@ Delta E 2000 is the perceptual colour difference between a pixel in the photo an
 - **Real edges are disappearing** (a jawline merges into the background): lower `--smooth`, or lower `--spatial_radius`.
 - **Edges look jagged**: raise `--boundary_sigma`. Lower it if fine detail is being rounded away.
 - **Regions with no number**: they are too narrow for a 2 mm digit. Raise `--min_width_mm` or `--min_size_mm`.
-- **A face is getting too few colours**: add `--skin-boost`.
+- **A face is getting too few colours**: put a `--focus` box around it, or add `--skin-boost` for light skin.
+- **Eyes and noses still lose their shape** with `--focus`: the detail is narrower than the limits inside the box. Lower `--focus_min_width_mm` first, then `--focus_min_size_mm`, or print larger.
+- **Too many fiddly regions inside the focus box**: raise `--focus_min_size_mm` and `--focus_min_width_mm` towards the limits of the rest of the image.
 - **Palette banding in gradients** (sky split into a few flat bands, bright stripes in the heatmap): this is inherent to a fixed palette; more `--colors` makes the bands finer, and `--min_palette_delta_e` stops the extra colours being wasted on near-duplicates elsewhere.
 - **Palette comes out shorter than `--colors`**: the image does not contain that many distinguishable colours at the current smoothing. Lower `--min_palette_delta_e` if you want them anyway.
 

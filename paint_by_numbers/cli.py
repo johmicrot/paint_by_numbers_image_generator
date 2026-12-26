@@ -11,6 +11,7 @@ from itertools import product
 import numpy as np
 from PIL import Image
 
+from paint_by_numbers.focus import focus_mask, parse_focus_box
 from paint_by_numbers.pipeline import run_single_config
 
 logger = logging.getLogger(__name__)
@@ -28,8 +29,8 @@ def paper_width_cm(paper: str, width_px: int, height_px: int) -> float:
     return short if height_px >= width_px else long
 
 
-def _crop_grid_center(image: np.ndarray, fraction: float) -> np.ndarray:
-    """Crop the centre of *image*, preserving its aspect ratio.
+def _crop_grid_center(image: np.ndarray, fraction: float) -> tuple:
+    """(rows, columns) slices for the centre of *image*, preserving its aspect ratio.
 
     fraction : fraction of image area to keep (e.g. 0.25 = centre 25%)
     """
@@ -41,11 +42,11 @@ def _crop_grid_center(image: np.ndarray, fraction: float) -> np.ndarray:
     x0 = (w - new_w) // 2
     logger.info("Grid crop: %d x %d centre region (%.0f%% of %d x %d)",
                 new_w, new_h, fraction * 100, w, h)
-    return image[y0:y0 + new_h, x0:x0 + new_w]
+    return slice(y0, y0 + new_h), slice(x0, x0 + new_w)
 
 
-def _crop_preview(image: np.ndarray, crop_fraction: float, center_xy: tuple) -> np.ndarray:
-    """Crop a square region from *image* for fast preview runs.
+def _crop_preview(image: np.ndarray, crop_fraction: float, center_xy: tuple) -> tuple:
+    """(rows, columns) slices for a square region of *image* for fast preview runs.
 
     crop_fraction : fraction of image *area* to keep (0.2 = 20%)
     center_xy     : (cx, cy) as fractions of width/height (0-1)
@@ -58,7 +59,7 @@ def _crop_preview(image: np.ndarray, crop_fraction: float, center_xy: tuple) -> 
     y0 = max(0, min(cy - side // 2, h - side))
     logger.info("Preview crop: %d x %d region at (%d, %d) -- %.0f%% of %d x %d",
                 side, side, x0, y0, crop_fraction * 100, w, h)
-    return image[y0:y0 + side, x0:x0 + side]
+    return slice(y0, y0 + side), slice(x0, x0 + side)
 
 
 def _load_rgb(path: str) -> np.ndarray:
@@ -91,6 +92,15 @@ def parse_arguments():
                    help="Graph-cut boundary cost, in delta E per boundary pixel. Labels are chosen to "
                         "minimise colour error plus this cost for every pixel of region boundary, so "
                         "higher values dissolve speckle and straighten edges. 0 disables.")
+    p.add_argument("--focus_weight", type=float, nargs="+", default=[8],
+                   help="How many times a pixel inside --focus counts when the palette is chosen. "
+                        "1 = no effect. Ignored without --focus.")
+    p.add_argument("--focus_min_size_mm", type=float, nargs="+", default=[2],
+                   help="Smallest region inside the --focus boxes, as the side of a square of equal "
+                        "area in mm. Never larger than --min_size_mm. Ignored without --focus.")
+    p.add_argument("--focus_min_width_mm", type=float, nargs="+", default=[1],
+                   help="Narrowest part of any region inside the --focus boxes, in mm. Never larger "
+                        "than --min_width_mm. Ignored without --focus.")
 
     # --- Single-value parameters ---
     p.add_argument("--print_width_cm", type=float, default=70.0,
@@ -113,6 +123,10 @@ def parse_arguments():
     p.add_argument("--skin-boost", action="store_true",
                    help="Oversample light skin tones and seed skin colours into the palette. "
                         "Use for portraits.")
+    p.add_argument("--focus", nargs="+", default=None, metavar="X0,Y0,X1,Y1",
+                   help="One or more boxes around the subject (left,top,right,bottom), as fractions of "
+                        "the full image or in pixels. Pixels inside get more weight in the palette, so "
+                        "more paints go to the subject.")
     p.add_argument("--label_scale_factor", type=float, default=2,
                    help="Upscale factor for the labeled PNG outputs.")
     p.add_argument("--border", default="50,50,50",
@@ -160,6 +174,11 @@ def main():
     if any(c < 2 or c > 255 for c in args.colors):
         raise SystemExit("Error: --colors values must be between 2 and 255")
 
+    if any(w <= 0 for w in args.focus_weight):
+        raise SystemExit("Error: --focus_weight must be positive")
+    if any(v <= 0 for v in args.focus_min_size_mm + args.focus_min_width_mm):
+        raise SystemExit("Error: --focus_min_size_mm and --focus_min_width_mm must be positive")
+
     preview_center = None
     if args.preview:
         try:
@@ -180,23 +199,43 @@ def main():
     # Scale from the full image, so crops keep the same physical region sizes.
     px_per_mm = image.shape[1] / (print_width_cm * 10.0)
     logger.info("Print width %.1f cm -> %.2f px/mm", print_width_cm, px_per_mm)
+    focus = None
+    if args.focus:
+        try:
+            boxes = [parse_focus_box(b, image.shape[1], image.shape[0]) for b in args.focus]
+        except ValueError:
+            raise SystemExit('Error: --focus boxes must be "X0,Y0,X1,Y1" (left,top,right,bottom) '
+                             'e.g. "0.3,0.1,0.7,0.5"')
+        focus = focus_mask(boxes, image.shape[1], image.shape[0])
+        logger.info("Focus region: %s px, %.0f%% of the image", boxes, focus.mean() * 100)
     if args.grid_crop is not None:
-        image = _crop_grid_center(image, args.grid_crop)
+        crop = _crop_grid_center(image, args.grid_crop)
+        image, focus = image[crop], None if focus is None else focus[crop]
     if args.preview:
-        image = _crop_preview(image, args.preview_crop, preview_center)
+        crop = _crop_preview(image, args.preview_crop, preview_center)
+        image, focus = image[crop], None if focus is None else focus[crop]
     image = np.ascontiguousarray(image)
+    if focus is not None and not focus.any():
+        logger.warning("The focus region is outside the crop and has no effect")
+        focus = None
+    focus_weights, focus_sizes, focus_widths = (
+        (args.focus_weight, args.focus_min_size_mm, args.focus_min_width_mm) if focus is not None
+        else ([1], [args.focus_min_size_mm[0]], [args.focus_min_width_mm[0]])
+    )
 
     # Order the grid so runs sharing a smoothed image / palette are adjacent and the
     # stage cache gets maximal reuse.
-    param_grid = list(product(args.smooth, args.colors, args.gc_lambda, args.min_size_mm, args.boundary_sigma, args.min_width_mm))
+    param_grid = list(product(args.smooth, args.colors, focus_weights, args.gc_lambda, args.min_size_mm,
+                              args.boundary_sigma, args.min_width_mm, focus_sizes, focus_widths))
     total = len(param_grid)
     t_start = time.time()
     results = []
     stage_cache: dict = {}
 
-    for i, (smooth, color_count, gc_lambda, min_size_mm, boundary_sigma, min_width_mm) in enumerate(param_grid, 1):
-        logger.info("[%d/%d] colors=%d smooth=%s gc_lambda=%s min_size_mm=%s boundary_sigma=%s min_width_mm=%s  (%.0fs elapsed)",
-                    i, total, color_count, smooth, gc_lambda, min_size_mm, boundary_sigma, min_width_mm, time.time() - t_start)
+    for i, (smooth, color_count, focus_weight, gc_lambda, min_size_mm, boundary_sigma, min_width_mm,
+            focus_min_size_mm, focus_min_width_mm) in enumerate(param_grid, 1):
+        logger.info("[%d/%d] colors=%d smooth=%s focus_weight=%s gc_lambda=%s min_size_mm=%s boundary_sigma=%s min_width_mm=%s  (%.0fs elapsed)",
+                    i, total, color_count, smooth, focus_weight, gc_lambda, min_size_mm, boundary_sigma, min_width_mm, time.time() - t_start)
         stats = run_single_config(
             image=image,
             outdir=args.outdir,
@@ -210,6 +249,10 @@ def main():
             spatial_radius=args.spatial_radius,
             work_width=args.work_width,
             skin_boost=args.skin_boost,
+            focus=focus,
+            focus_weight=float(focus_weight),
+            focus_min_size_mm=float(focus_min_size_mm),
+            focus_min_width_mm=float(focus_min_width_mm),
             min_palette_delta_e=args.min_palette_delta_e,
             gc_lambda=float(gc_lambda),
             gc_cycles=args.gc_cycles,

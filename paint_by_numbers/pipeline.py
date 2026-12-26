@@ -12,12 +12,14 @@ import logging
 import os
 import time
 
+import cv2
 import numpy as np
 from PIL import Image
 
 from paint_by_numbers.color_reduction import fit_palette, pairwise_delta_e, quantize, rgb_uint8_to_lab
 from paint_by_numbers.diagnostics import render_palette_joins
 from paint_by_numbers.fidelity import delta_e_map, fidelity_stats, render_heatmap
+from paint_by_numbers.focus import focus_tag
 from paint_by_numbers.graphcut import potts_labels
 from paint_by_numbers.labeling import analyze_regions, render_labeled_rasters
 from paint_by_numbers.palette import create_color_palette
@@ -52,6 +54,10 @@ def run_single_config(
     spatial_radius: int = None,
     work_width: int = 1400,
     skin_boost: bool = False,
+    focus: np.ndarray = None,
+    focus_weight: float = 1.0,
+    focus_min_size_mm: float = 2.0,
+    focus_min_width_mm: float = 1.0,
     min_palette_delta_e: float = 4.0,
     gc_lambda: float = 8.0,
     gc_cycles: int = 1,
@@ -71,6 +77,11 @@ def run_single_config(
     at least *min_size_mm* square in area and *min_width_mm* across at its
     narrowest. *print_width_cm* only names the run, so runs at different
     print sizes never collide.
+
+    *focus* (optional (H, W) bool mask) marks the subject. Its pixels count
+    *focus_weight* times in the palette fit, and regions inside it may be as
+    small as *focus_min_size_mm* / *focus_min_width_mm* (never larger than the
+    limits for the rest of the image). Without a mask the run is unchanged.
 
     *stage_cache* (optional dict shared across grid-search runs) memoises the
     smoothed image, the palette, the raw quantisation and the graph-cut labels,
@@ -94,6 +105,27 @@ def run_single_config(
         f"gc{format_param(float(gc_lambda))}_"
         f"pw{format_param(float(print_width_cm))}"
     )
+    if focus is not None and not focus.any():
+        focus = None
+    focus_id = None      # set when the palette fit is weighted
+    fine_focus = None    # the mask, when regions inside it get smaller limits
+    focus_min_area_px = focus_min_width_px = None
+    if focus is not None:
+        focus_min_size_mm = min(float(focus_min_size_mm), float(min_size_mm))
+        focus_min_width_mm = min(float(focus_min_width_mm), float(min_width_mm))
+        weighted = focus_weight != 1
+        finer = focus_min_size_mm < min_size_mm or focus_min_width_mm < min_width_mm
+        if weighted or finer:
+            tag = focus_tag(focus)
+            param_str += (f"_fw{format_param(float(focus_weight))}"
+                          f"_fms{format_param(focus_min_size_mm)}"
+                          f"_fmw{format_param(focus_min_width_mm)}_fb{tag}")
+        if weighted:
+            focus_id = tag
+        focus_min_width_px = max(1, int(round(focus_min_width_mm * px_per_mm)))
+        focus_min_area_px = max(1, int(round((focus_min_size_mm * px_per_mm) ** 2)))
+        if finer:
+            fine_focus = focus
     run_dir = os.path.join(outdir, "runs", param_str)
     os.makedirs(run_dir, exist_ok=True)
 
@@ -102,6 +134,10 @@ def run_single_config(
     logger.info("Scale %.2f px/mm: min size %s mm = %d px area, min width %s mm = %d px",
                 px_per_mm, format_param(float(min_size_mm)), min_area_px,
                 format_param(float(min_width_mm)), min_width_px)
+    if fine_focus is not None:
+        logger.info("Inside the focus region: min size %s mm = %d px area, min width %s mm = %d px",
+                    format_param(focus_min_size_mm), focus_min_area_px,
+                    format_param(focus_min_width_mm), focus_min_width_px)
 
     quantized_path = os.path.join(run_dir, f"quantized_{param_str}.png")
     index_path = os.path.join(run_dir, f"index_{param_str}.png")
@@ -121,7 +157,8 @@ def run_single_config(
     else:
         cache = stage_cache if stage_cache is not None else {}
         key_smooth = ("smoothed", float(smooth), int(spatial_radius), int(work_width))
-        key_palette = ("palette", key_smooth, int(color_count), bool(skin_boost), float(min_palette_delta_e), int(seed))
+        key_palette = ("palette", key_smooth, int(color_count), bool(skin_boost), float(min_palette_delta_e), int(seed),
+                       focus_id, float(focus_weight) if focus_id else None)
         key_quant = ("quantized", key_palette)
         key_gc = ("graphcut", key_quant, float(gc_lambda), int(gc_cycles), int(work_width))
 
@@ -139,7 +176,8 @@ def run_single_config(
         t0 = time.time()
         palette = cache.get(key_palette)
         if palette is None:
-            palette = fit_palette(smoothed, int(color_count), skin_boost=skin_boost,
+            weights = None if focus_id is None else np.where(focus, float(focus_weight), 1.0)
+            palette = fit_palette(smoothed, int(color_count), skin_boost=skin_boost, pixel_weights=weights,
                                   min_delta_e=min_palette_delta_e, seed=seed)
             cache[key_palette] = palette
         centers_lab, centers_rgb, palette_info = palette
@@ -174,8 +212,9 @@ def run_single_config(
         t0 = time.time()
         def _cleanup(index_map, palette_lab):
             index_map = smooth_boundaries(index_map, len(palette_lab), boundary_sigma)
-            index_map = enforce_min_width(index_map, min_width_px)
-            return absorb_small_regions(index_map, pairwise_delta_e(palette_lab), min_area_px)
+            index_map = enforce_min_width(index_map, min_width_px, fine_focus, focus_min_width_px)
+            return absorb_small_regions(index_map, pairwise_delta_e(palette_lab), min_area_px,
+                                        focus=fine_focus, focus_min_area=focus_min_area_px)
 
         idx = _cleanup(idx, centers_lab)
         logger.info("Region cleanup done (%.2fs)", time.time() - t0)
@@ -225,12 +264,24 @@ def run_single_config(
     t0 = time.time()
     de = delta_e_map(image, centers_lab, idx)
     stats.update(fidelity_stats(de))
+    if focus is not None:
+        in_focus = cv2.resize(focus.astype(np.uint8), de.shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
+        stats["focus_weight"] = float(focus_weight)
+        stats["focus_min_area_px"] = int(focus_min_area_px)
+        stats["focus_min_width_px"] = int(focus_min_width_px)
+        inside = np.bincount(comp.ravel(), weights=focus.ravel(), minlength=n_regions)
+        stats["focus_regions"] = int((inside * 2 >= areas).sum())
+        stats["focus_colors"] = int(len(np.unique(idx[focus])))
+        stats["focus_delta_e_mean"] = round(float(de[in_focus].mean()), 2) if in_focus.any() else None
     render_heatmap(de, heatmap_path)
     del de
     logger.info("Fidelity done (%.2fs)", time.time() - t0)
     logger.info("Regions: %d | smallest %.1f mm | median %.1f mm | colours used %d/%d | delta E mean %.1f p95 %.1f",
                 n_regions, stats["region_min_mm"], stats["region_median_mm"], stats["colors_used"], n_colors,
                 stats["delta_e_mean"], stats["delta_e_p95"])
+    if focus is not None:
+        logger.info("Focus region: %d regions | %d colours used inside | delta E mean %s",
+                    stats["focus_regions"], stats["focus_colors"], stats["focus_delta_e_mean"])
 
     stats["seconds"] = round(time.time() - t_run, 2)
     if not save:
@@ -260,8 +311,9 @@ def run_single_config(
     logger.info("Labeled rasters + SVGs done (%.2fs)", time.time() - t0)
 
     if skipped:
+        limits = "--focus_min_width_mm or --focus_min_size_mm" if fine_focus is not None else "--min_width_mm or --min_size_mm"
         logger.warning("%d region(s) too narrow to receive a number (inscribed radius under 1 mm); "
-                       "raise --min_width_mm or --min_size_mm to remove them", skipped)
+                       "raise %s to remove them", skipped, limits)
     stats["unlabeled_regions"] = int(skipped)
     stats["seconds"] = round(time.time() - t_run, 2)
     with open(stats_path, "w") as f:

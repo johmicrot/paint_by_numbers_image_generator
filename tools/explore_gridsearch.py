@@ -35,6 +35,9 @@ _PARAM_SPEC = {
     "pd": ("PaletteSep", lambda s: float(s.replace("p", "."))),
     "gc": ("GraphCut", lambda s: float(s.replace("p", "."))),
     "pw": ("PrintWidth_cm", lambda s: float(s.replace("p", "."))),
+    "fw": ("FocusWeight", lambda s: float(s.replace("p", "."))),
+    "fms": ("FocusMinSize_mm", lambda s: float(s.replace("p", "."))),
+    "fmw": ("FocusMinWidth_mm", lambda s: float(s.replace("p", "."))),
 }
 _PART_RE = re.compile(r"^([a-z]+)(.+)$")
 
@@ -73,6 +76,8 @@ def load_data(directory):
                 row["MedianSize_mm"] = s.get("region_median_mm")
                 row["DeltaE"] = s.get("delta_e_mean")
                 row["DeltaE95"] = s.get("delta_e_p95")
+                if "focus_delta_e_mean" in s:
+                    row["DeltaEFocus"] = s["focus_delta_e_mean"]
                 row["Seconds"] = s.get("seconds")
             except (OSError, ValueError):
                 pass
@@ -80,6 +85,12 @@ def load_data(directory):
         data.append(row)
 
     df = pd.DataFrame(data)
+    if "FocusWeight" in df.columns:  # runs without a focus region have no fw part
+        df["FocusWeight"] = df["FocusWeight"].fillna(1.0)
+    # ... and inside limits equal to the limits of the whole image
+    for col, base in (("FocusMinSize_mm", "MinSize_mm"), ("FocusMinWidth_mm", "MinWidth_mm")):
+        if col in df.columns and base in df.columns:
+            df[col] = df[col].fillna(df[base])
     param_cols = [c for c, _ in _PARAM_SPEC.values() if c in df.columns]
     if param_cols:
         df = df.dropna(subset=param_cols, how="all")
@@ -141,6 +152,8 @@ else:
                     caption += f" | **Median area** {row.get('MedianArea'):.0f} px"
                 if pd.notna(row.get("DeltaE")):
                     caption += f" | **dE** {row['DeltaE']:.1f}"
+                if pd.notna(row.get("DeltaEFocus")):
+                    caption += f" (focus {row['DeltaEFocus']:.1f}, weight {row.get('FocusWeight', 1):g})"
                 if pd.notna(row.get("Colours")) and int(row["Colours"]) != row.get("Colors"):
                     caption += f" | **palette** {int(row['Colours'])}"
             st.markdown(caption)

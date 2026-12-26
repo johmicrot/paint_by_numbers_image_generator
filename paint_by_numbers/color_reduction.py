@@ -175,11 +175,16 @@ def fit_palette(
     color_count: int,
     *,
     skin_boost: bool = False,
+    pixel_weights: np.ndarray = None,
     min_delta_e: float = 4.0,
     max_samples: int = 150_000,
     seed: int = 0,
 ):
     """Fit a palette of up to *color_count* entries to *image* with KMeans in CIELAB.
+
+    *pixel_weights* (optional, (H, W)) sets how much each pixel counts: the fit
+    runs on a random sample, and a pixel is drawn in proportion to its weight, so
+    the clusters, the merges and the re-spent slots all follow the weights.
 
     Returns
     -------
@@ -190,7 +195,11 @@ def fit_palette(
     lab = rgb_to_lab_pixels(image)
     rng = np.random.default_rng(seed)
     n = lab.shape[0]
-    sample = lab[rng.choice(n, min(max_samples, n), replace=False)]
+    if pixel_weights is None:
+        sample = lab[rng.choice(n, min(max_samples, n), replace=False)]
+    else:
+        p = pixel_weights.ravel().astype(np.float64)
+        sample = lab[rng.choice(n, min(max_samples, n), replace=True, p=p / p.sum())]
 
     if skin_boost:
         skin = lab[_light_skin_mask(image).ravel()]
