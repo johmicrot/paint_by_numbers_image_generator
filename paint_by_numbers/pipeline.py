@@ -1,5 +1,6 @@
 """End-to-end pipeline for a single parameter configuration.
 
+  0. Optional saturation, contrast and brightness boost of the photo
   1. Edge-preserving (mean-shift) smoothing
   2. Palette fit (KMeans in CIELAB) and per-pixel quantisation
   3. Graph-cut relabelling (Potts model): colour error vs. boundary length
@@ -16,6 +17,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from paint_by_numbers.adjust import adjust_colors
 from paint_by_numbers.color_reduction import fit_palette, pairwise_delta_e, quantize, rgb_uint8_to_lab
 from paint_by_numbers.diagnostics import render_palette_joins
 from paint_by_numbers.fidelity import delta_e_map, fidelity_stats, render_heatmap
@@ -54,6 +56,9 @@ def run_single_config(
     spatial_radius: int = None,
     work_width: int = 1400,
     skin_boost: bool = False,
+    saturation: float = 1.0,
+    contrast: float = 1.0,
+    brightness: float = 1.0,
     focus: np.ndarray = None,
     focus_weight: float = 1.0,
     focus_min_size_mm: float = 2.0,
@@ -79,6 +84,10 @@ def run_single_config(
     at least *min_size_mm* square in area and *min_width_mm* across at its
     narrowest. *print_width_cm* only names the run, so runs at different
     print sizes never collide.
+
+    *saturation*, *contrast* and *brightness* boost the photo before anything
+    else (see adjust.adjust_colors); every later step and the fidelity score
+    then work from the boosted photo. With all three at 1 the run is unchanged.
 
     *focus* (optional (H, W) bool mask) marks the subject. Its pixels count
     *focus_weight* times in the palette fit, and regions inside it may be as
@@ -107,6 +116,11 @@ def run_single_config(
         f"gc{format_param(float(gc_lambda))}_"
         f"pw{format_param(float(print_width_cm))}"
     )
+    boosted = saturation != 1 or contrast != 1 or brightness != 1
+    if boosted:
+        param_str += f"_sat{format_param(float(saturation))}_con{format_param(float(contrast))}"
+        if brightness != 1:
+            param_str += f"_bri{format_param(float(brightness))}"
     if focus is not None and not focus.any():
         focus = None
     focus_id = None      # set when the palette fit is weighted
@@ -149,6 +163,20 @@ def run_single_config(
     cache_files = [quantized_path, index_path, palette_path]
 
     t_run = time.time()
+    cache = stage_cache if stage_cache is not None else {}
+    key_adjust = ("adjusted", float(saturation), float(contrast), float(brightness))
+    if boosted:
+        adjusted = cache.get(key_adjust)
+        if adjusted is None:
+            adjusted = adjust_colors(image, float(saturation), float(contrast), float(brightness))
+            cache[key_adjust] = adjusted
+            logger.info("Colour boost done (%.2fs)  saturation x%g contrast x%g brightness x%g",
+                        time.time() - t_run, saturation, contrast, brightness)
+        image = adjusted
+        adjusted_path = os.path.join(run_dir, f"adjusted_{param_str}.png")
+        if (save or debug) and (no_cache or not os.path.isfile(adjusted_path)):
+            _save_png(adjusted_path, image)
+
     if not no_cache and all(os.path.isfile(p) for p in cache_files):
         logger.info("Cache hit -- loading index map and palette")
         idx = np.array(Image.open(index_path)).astype(np.int32)
@@ -157,8 +185,7 @@ def run_single_config(
         palette_info = {}
         quantized = centers_rgb[idx]
     else:
-        cache = stage_cache if stage_cache is not None else {}
-        key_smooth = ("smoothed", float(smooth), int(spatial_radius), int(work_width))
+        key_smooth = ("smoothed", key_adjust, float(smooth), int(spatial_radius), int(work_width))
         key_palette = ("palette", key_smooth, int(color_count), bool(skin_boost), float(min_palette_delta_e), int(seed),
                        focus_id, float(focus_weight) if focus_id else None)
         key_quant = ("quantized", key_palette)
@@ -250,6 +277,9 @@ def run_single_config(
         "params": param_str,
         "print_width_cm": float(print_width_cm),
         "px_per_mm": round(float(px_per_mm), 3),
+        "saturation": float(saturation),
+        "contrast": float(contrast),
+        "brightness": float(brightness),
         "min_area_px": int(min_area_px),
         "min_width_px": int(min_width_px),
         "regions": int(n_regions),

@@ -92,6 +92,17 @@ def parse_arguments():
                    help="Graph-cut boundary cost, in delta E per boundary pixel. Labels are chosen to "
                         "minimise colour error plus this cost for every pixel of region boundary, so "
                         "higher values dissolve speckle and straighten edges. 0 disables.")
+    p.add_argument("--saturation", type=float, nargs="+", default=[1.0],
+                   help="Saturation boost applied to the photo before anything else. 1 = unchanged. "
+                        "Try 1.2 to 1.5 when oranges and browns come out beige or grey.")
+    p.add_argument("--contrast", type=float, nargs="+", default=[1.0],
+                   help="Contrast boost applied to the photo before anything else: lifts light tones "
+                        "and deepens dark ones, black and white stay in place. 1 = unchanged. "
+                        "Try 1.1 to 1.3 when whites come out grey.")
+    p.add_argument("--brightness", type=float, nargs="+", default=[1.0],
+                   help="Brightness boost applied to the photo before anything else: lifts everything "
+                        "between black and white, mid tones the most. 1 = unchanged. Try 1.15 to 1.3 "
+                        "when white fur in shade comes out grey.")
     p.add_argument("--focus_weight", type=float, nargs="+", default=[8],
                    help="How many times a pixel inside --focus counts when the palette is chosen. "
                         "1 = no effect. Ignored without --focus.")
@@ -184,6 +195,8 @@ def main():
 
     if args.small_number_mm < 0:
         raise SystemExit("Error: --small_number_mm must be 0 or more")
+    if any(v <= 0 for v in args.saturation + args.contrast + args.brightness):
+        raise SystemExit("Error: --saturation, --contrast and --brightness must be positive")
     if any(w <= 0 for w in args.focus_weight):
         raise SystemExit("Error: --focus_weight must be positive")
     if any(v <= 0 for v in args.focus_min_size_mm + args.focus_min_width_mm):
@@ -233,19 +246,23 @@ def main():
         else ([1], [args.focus_min_size_mm[0]], [args.focus_min_width_mm[0]])
     )
 
-    # Order the grid so runs sharing a smoothed image / palette are adjacent and the
-    # stage cache gets maximal reuse.
-    param_grid = list(product(args.smooth, args.colors, focus_weights, args.gc_lambda, args.min_size_mm,
+    # Order the grid so runs sharing a boosted photo / smoothed image / palette are
+    # adjacent and the stage cache gets maximal reuse.
+    param_grid = list(product(args.saturation, args.contrast, args.brightness, args.smooth, args.colors, focus_weights, args.gc_lambda, args.min_size_mm,
                               args.boundary_sigma, args.min_width_mm, focus_sizes, focus_widths))
     total = len(param_grid)
     t_start = time.time()
     results = []
     stage_cache: dict = {}
+    boost = None
 
-    for i, (smooth, color_count, focus_weight, gc_lambda, min_size_mm, boundary_sigma, min_width_mm,
+    for i, (saturation, contrast, brightness, smooth, color_count, focus_weight, gc_lambda, min_size_mm, boundary_sigma, min_width_mm,
             focus_min_size_mm, focus_min_width_mm) in enumerate(param_grid, 1):
-        logger.info("[%d/%d] colors=%d smooth=%s focus_weight=%s gc_lambda=%s min_size_mm=%s boundary_sigma=%s min_width_mm=%s  (%.0fs elapsed)",
-                    i, total, color_count, smooth, focus_weight, gc_lambda, min_size_mm, boundary_sigma, min_width_mm, time.time() - t_start)
+        if (saturation, contrast, brightness) != boost:   # nothing cached for another boost is used again
+            stage_cache.clear()
+            boost = (saturation, contrast, brightness)
+        logger.info("[%d/%d] saturation=%s contrast=%s brightness=%s colors=%d smooth=%s focus_weight=%s gc_lambda=%s min_size_mm=%s boundary_sigma=%s min_width_mm=%s  (%.0fs elapsed)",
+                    i, total, saturation, contrast, brightness, color_count, smooth, focus_weight, gc_lambda, min_size_mm, boundary_sigma, min_width_mm, time.time() - t_start)
         stats = run_single_config(
             image=image,
             outdir=args.outdir,
@@ -259,6 +276,9 @@ def main():
             spatial_radius=args.spatial_radius,
             work_width=args.work_width,
             skin_boost=args.skin_boost,
+            saturation=float(saturation),
+            contrast=float(contrast),
+            brightness=float(brightness),
             focus=focus,
             focus_weight=float(focus_weight),
             focus_min_size_mm=float(focus_min_size_mm),

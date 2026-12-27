@@ -35,6 +35,9 @@ _PARAM_SPEC = {
     "pd": ("PaletteSep", lambda s: float(s.replace("p", "."))),
     "gc": ("GraphCut", lambda s: float(s.replace("p", "."))),
     "pw": ("PrintWidth_cm", lambda s: float(s.replace("p", "."))),
+    "sat": ("Saturation", lambda s: float(s.replace("p", "."))),
+    "con": ("Contrast", lambda s: float(s.replace("p", "."))),
+    "bri": ("Brightness", lambda s: float(s.replace("p", "."))),
     "fw": ("FocusWeight", lambda s: float(s.replace("p", "."))),
     "fms": ("FocusMinSize_mm", lambda s: float(s.replace("p", "."))),
     "fmw": ("FocusMinWidth_mm", lambda s: float(s.replace("p", "."))),
@@ -85,8 +88,9 @@ def load_data(directory):
         data.append(row)
 
     df = pd.DataFrame(data)
-    if "FocusWeight" in df.columns:  # runs without a focus region have no fw part
-        df["FocusWeight"] = df["FocusWeight"].fillna(1.0)
+    for col in ("Saturation", "Contrast", "Brightness", "FocusWeight"):  # runs without a boost or a focus region
+        if col in df.columns:
+            df[col] = df[col].fillna(1.0)
     # ... and inside limits equal to the limits of the whole image
     for col, base in (("FocusMinSize_mm", "MinSize_mm"), ("FocusMinWidth_mm", "MinWidth_mm")):
         if col in df.columns and base in df.columns:
@@ -186,6 +190,7 @@ palette_png = _output("palette")
 palette_csv = _output("palette", "csv")
 fidelity_png = _output("fidelity")
 joins_png = _output("palette_joins")
+adjusted_png = _output("adjusted")
 svg_outline = _output("pbn_outline", "svg")
 svg_color = _output("pbn_color", "svg")
 
@@ -199,12 +204,16 @@ if outline_png is None:
         panels.append((fidelity_png, "Colour error versus the photo"))
     if joins_png:
         panels.append((joins_png, "Palette separation: red = shapes joined, green = new division"))
+    if adjusted_png:
+        panels.append((adjusted_png, "The photo after the colour boost"))
     for col, (path, cap) in zip(st.columns(len(panels)), panels):
         col.image(path, use_container_width=True, caption=cap)
 else:
     tab_names = ["Outline sheet", "Colour sheet", "Palette", "Preview", "Fidelity"]
     if joins_png:
         tab_names.append("Palette joins")
+    if adjusted_png:
+        tab_names.append("Boosted photo")
     tabs = st.tabs(tab_names)
     with tabs[0]:
         st.image(outline_png, use_container_width=True)
@@ -227,6 +236,11 @@ else:
             st.image(joins_png, use_container_width=True,
                      caption="What palette separation changed: red boundaries were removed (shapes joined), "
                              "green were added by re-spent colours, grey unchanged.")
+    if adjusted_png:
+        with tabs[-1]:
+            st.image(adjusted_png, use_container_width=True,
+                     caption="The photo after the colour boost. The paints are "
+                             "chosen to match this image, and the fidelity map compares against it.")
 
     dl_cols = st.columns(2)
     for col, path, label in zip(dl_cols, (svg_outline, svg_color),

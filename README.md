@@ -40,6 +40,8 @@ Outputs land in `results/GS1/runs/<params>/`.
 4. **Region cleanup.** Boundaries are rounded off, parts narrower than `--min_width_mm` are reassigned, and every region smaller than a `--min_size_mm` square is merged into the adjacent region with the closest colour. Both limits are millimetres on the printed sheet, converted using the print width, so every remaining region is big enough to paint at the size you print. Inside a `--focus` box the smaller `--focus_min_size_mm` and `--focus_min_width_mm` apply instead, so eyes and noses keep their shape.
 5. **Sheet generation** (with `--save`). Each region's outline is traced as a simplified polygon, its number is placed at the point farthest from any edge and sized to fit. A region too small for a 2 mm number gets the largest number down to `--small_number_mm` whose text fits inside it, placed where it fits best. The result is written as labeled PNGs and SVGs.
 
+**Optional colour boost.** With `--saturation`, `--contrast` or `--brightness` the photo is adjusted before step 1, and every step above then works from the adjusted photo. See [Colour boost](#colour-boost).
+
 Labels on the sheet match the colour sheet. By default every paint has one character, because one character fits a small region where a two-digit number does not: 1 to 9, then capital letters, then lower-case letters. Look-alikes such as I and O and the widest letters such as M and W are left out, which gives 40 labels; paints beyond that keep their number. `--labels numbers` gives 1, 2, 3, ... instead.
 
 ---
@@ -51,6 +53,7 @@ paint_by_numbers/           # Core Python package
 ├── __main__.py             # python -m paint_by_numbers
 ├── cli.py                  # CLI argument parsing and grid-search loop
 ├── pipeline.py             # Single-config pipeline orchestration
+├── adjust.py               # Optional saturation, contrast and brightness boost of the photo
 ├── smoothing.py            # Mean-shift edge-preserving smoothing
 ├── focus.py                # Focus boxes around the subject
 ├── color_reduction.py      # KMeans palette fit (optional focus / skin boost) + quantisation
@@ -84,6 +87,9 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--gc_lambda` | `8` | yes | Graph-cut boundary cost in delta E per boundary pixel. Higher dissolves more speckle and straightens edges; `0` disables the graph cut. Try 4 to 16. |
 | `--boundary_sigma` | `1.5` | yes | Blur radius (px) used to round off region edges. `0` disables. |
 | `--min_width_mm` | `2` | yes | Narrowest part of any region on the printed sheet, in mm. Narrower parts are reassigned to the nearest neighbour. |
+| `--saturation` | `1` | yes | Saturation boost of the photo before anything else. `1` leaves it unchanged; try 1.2 to 1.5. |
+| `--contrast` | `1` | yes | Contrast boost of the photo before anything else: light tones get lighter and dark tones darker, black and white stay in place. `1` leaves it unchanged; try 1.1 to 1.3. |
+| `--brightness` | `1` | yes | Brightness boost of the photo before anything else: everything between black and white gets lighter, mid tones the most. `1` leaves it unchanged; try 1.15 to 1.3. |
 | `--focus_weight` | `8` | yes | How many times a pixel inside `--focus` counts when the palette is chosen. `1` has no effect. Ignored without `--focus`. |
 | `--focus_min_size_mm` | `2` | yes | Smallest region inside the `--focus` boxes, in mm. Never larger than `--min_size_mm`. |
 | `--focus_min_width_mm` | `1` | yes | Narrowest part of any region inside the `--focus` boxes, in mm. Never larger than `--min_width_mm`. |
@@ -126,6 +132,24 @@ python -m paint_by_numbers --input images/cats.png --paper a4 --colors 40 --focu
 
 The number of colours stays the same, and outside the boxes `--min_size_mm` and `--min_width_mm` apply as before. A region belongs to the box when most of it lies inside. Runs with a focus region end in `fw<weight>_fms<size>_fmw<width>_fb<id>`, where the id stands for the boxes. To compare, run the same command without `--focus`. To change only the palette, set the two focus limits to the same values as `--min_size_mm` and `--min_width_mm`.
 
+### Colour boost
+
+A flat-colour painting gives every patch one paint, and a limited palette shares paints between surfaces, so orange fur drifts towards beige and brown leather towards grey. `--saturation` and `--contrast` adjust the photo before anything else, which pulls those colours apart so the palette keeps them apart. `--brightness` is for white fur in shade, which the photo records as a mid grey and a flat paint shows as exactly that grey.
+
+```bash
+python -m paint_by_numbers --input images/cats.png --paper a4 --colors 40 --saturation 1.25 --contrast 1.15 --brightness 1.15
+
+# each accepts several values, like the other grid parameters
+python -m paint_by_numbers --input images/cats.png --paper a4 --colors 40 --saturation 1 1.25 1.5 --contrast 1 1.15 1.3
+```
+
+- `--saturation` multiplies the colourfulness and keeps hue and lightness. A colour that becomes too saturated to display is held at the most saturated colour of the same lightness.
+- `--contrast` is an S-curve on lightness around mid grey. It adds regions, about 10% at 1.15 on the two test photos, because lightness steps that used to share a paint now get two. Saturation can move the region count either way.
+- `--brightness` is a gamma curve on lightness, applied before the contrast curve. Black and white stay in place; at 1.3 a mid grey of lightness 58 (of 100) becomes 66. Dark areas get lighter too, so a dark subject loses some depth.
+- With all three at `1` (the default) the photo is used as it is and the results are the same as without the options.
+- The fidelity score and heatmap compare against the boosted photo, since that is what the paints are chosen to match. `--save` and `--debug` write it as `adjusted_<params>.png`.
+- Runs with a boost carry `sat<value>_con<value>` in their name, followed by `bri<value>` when the brightness is not 1.
+
 ### Output files (per run)
 
 | File | When | Contents |
@@ -135,7 +159,8 @@ The number of colours stays the same, and outside the boxes `--min_size_mm` and 
 | `stats_<params>.json` | always | Region count, final palette size and merges, smallest and median region area, colour error (mean, 95th percentile, max delta E 2000), run time. With `--focus` also the regions, colours used and mean colour error inside the boxes. |
 | `smoothed_<params>.png`, `quantized_raw_<params>.png`, `graphcut_<params>.png` | `--debug` | The image after each stage: smoothing, nearest-colour quantisation, graph-cut relabelling. |
 | `palette_joins_<params>.png` | `--debug` | The result with boundaries coloured by what palette separation did: red were removed (shapes joined), green were added by re-spent colours. |
-| `fidelity_<params>.png` | always | Heatmap of colour error versus the photo on a fixed 0 to 20 delta E 2000 scale, so runs compare directly. |
+| `adjusted_<params>.png` | `--save` or `--debug`, with a boost | The photo after the colour boost. |
+| `fidelity_<params>.png` | always | Heatmap of colour error versus the photo (the boosted photo when a boost is set) on a fixed 0 to 20 delta E 2000 scale, so runs compare directly. |
 | `labeled_<params>.png` | `--save` | Colour fill, outlines and numbers. |
 | `labeled_outline_<params>.png` | `--save` | White background, outlines and numbers. The printable sheet. |
 | `pbn_outline_<params>.svg`, `pbn_color_<params>.svg` | `--save` | Same two sheets as vector graphics. Print at any size. |
@@ -153,6 +178,9 @@ Delta E 2000 is the perceptual colour difference between a pixel in the photo an
 - **Edges look jagged**: raise `--boundary_sigma`. Lower it if fine detail is being rounded away.
 - **Numbers touch the outlines**: the region is smaller than its number even at `--small_number_mm`. The run log and `numbers_not_fitting` in the stats say how many. Raise `--min_width_mm` or `--min_size_mm` (inside a focus box, the two focus limits); a 1 mm wide region cannot hold a number at all.
 - **Small numbers look rough**: print the SVG, or raise `--label_scale_factor` so the PNG sheet reaches the printer's resolution (about 24 px per mm for 600 dpi).
+- **Oranges and browns come out beige or grey**: raise `--saturation`, 1.2 to 1.5. At 1.5 faint colour casts in neutral areas (a grey floor) start to show as coloured patches.
+- **The result looks flat**: raise `--contrast`, 1.1 to 1.3. Expect more regions.
+- **White fur in shade comes out grey**: raise `--brightness`, 1.15 to 1.3. The contrast curve hardly moves tones that close to mid grey.
 - **A face is getting too few colours**: put a `--focus` box around it, or add `--skin-boost` for light skin.
 - **Eyes and noses still lose their shape** with `--focus`: the detail is narrower than the limits inside the box. Lower `--focus_min_width_mm` first, then `--focus_min_size_mm`, or print larger.
 - **Too many fiddly regions inside the focus box**: raise `--focus_min_size_mm` and `--focus_min_width_mm` towards the limits of the rest of the image.
