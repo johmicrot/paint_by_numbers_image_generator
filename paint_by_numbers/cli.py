@@ -289,7 +289,9 @@ def main():
                         s["delta_e_mean"], s["seconds"])
         summary_path = os.path.join(args.outdir, "grid_summary.csv")
         with open(summary_path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(results[0].keys()))
+            # A run loaded from the cache has no palette-merge counts, so take the columns from every run.
+            fields = list(dict.fromkeys(key for s in results for key in s))
+            writer = csv.DictWriter(f, fieldnames=fields, restval="")
             writer.writeheader()
             writer.writerows(results)
         logger.info("Summary written to %s", summary_path)
