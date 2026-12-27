@@ -42,6 +42,8 @@ Outputs land in `results/GS1/runs/<params>/`.
 
 **Optional colour boost.** With `--saturation`, `--contrast` or `--brightness` the photo is adjusted before step 1, and every step above then works from the adjusted photo. See [Colour boost](#colour-boost).
 
+**Optional paint set.** With `--paint_set` every palette colour of step 2 is replaced by the closest colour the tubes of that set can mix, and the colour sheet shows the recipe. See [Mixing recipes](#mixing-recipes).
+
 Labels on the sheet match the colour sheet. By default every paint has one character, because one character fits a small region where a two-digit number does not: 1 to 9, then capital letters, then lower-case letters. Look-alikes such as I and O and the widest letters such as M and W are left out, which gives 40 labels; paints beyond that keep their number. `--labels numbers` gives 1, 2, 3, ... instead.
 
 ---
@@ -61,12 +63,16 @@ paint_by_numbers/           # Core Python package
 ├── labeling.py             # Outline tracing, number placement, labeled PNGs
 ├── svg_export.py           # Outline / colour SVG sheets
 ├── palette.py              # Colour sheet PNG + CSV
+├── mixing.py               # Paint mixing: colour of a mix of tubes, recipe for a colour
+├── paint_sets/             # One file per paint set: absorption and scattering of every tube
 ├── fidelity.py             # Colour error score + heatmap versus the photo
 ├── utils.py                # Timer, formatting, font loading
 tools/                      # Standalone CLI scripts
 ├── divider.py              # Split output into A4 printable pages
 ├── square_drawer.py        # 1cm grid overlay for 70x100cm canvas
 ├── explore_gridsearch.py   # Streamlit app to browse grid-search results
+├── fit_paint_set.py        # Fit a paint set file to mixes of known colour
+├── paint_data/             # Those mixes, one file per paint set
 ```
 
 ---
@@ -101,6 +107,7 @@ Grid parameters accept one or more space-separated values; every combination is 
 | `--skin-boost` | off | | Oversample light skin tones and seed skin colours into the palette. Use for portraits. |
 | `--label_scale_factor` | `2` | | Upscale factor for the labeled PNGs. |
 | `--labels` | `letters` | | `letters`: one character per paint (1 to 9, then letters). `numbers`: 1, 2, 3, ... The colour sheet shows the same labels. |
+| `--paint_set` | | | Limit the paints to colours a set of tubes can mix and print a recipe per paint on the colour sheet. Available: `golden-intro-6` (Golden Heavy Body intro set of 6). Without it any colour is allowed and there are no recipes. |
 | `--small_number_mm` | `1.3` | | Smallest number height. A region too small for a 2 mm number gets the largest size down to this one that fits inside it. `0` restores the old rule: every number at least 2 mm, and none in regions under 2 mm across. |
 | `--border` | `50,50,50` | | RGB outline colour. |
 | `--print_width_cm` | `70` | | Width of the printed sheet. Sets the pixels-per-mm scale that the `_mm` parameters, the number sizes and the SVG page size are derived from. |
@@ -150,6 +157,32 @@ python -m paint_by_numbers --input images/cats.png --paper a4 --colors 40 --satu
 - The fidelity score and heatmap compare against the boosted photo, since that is what the paints are chosen to match. `--save` and `--debug` write it as `adjusted_<params>.png`.
 - Runs with a boost carry `sat<value>_con<value>` in their name, followed by `bri<value>` when the brightness is not 1.
 
+### Mixing recipes
+
+Without a paint set the program picks any colour it likes, and you have to match every paint by eye. `--paint_set` names the tubes you own. Every paint then becomes a colour those tubes can mix, and the colour sheet shows how.
+
+```bash
+python -m paint_by_numbers --input images/cats.png --paper a4 --colors 40 --paint_set golden-intro-6 --save
+```
+
+`golden-intro-6` is the Golden Heavy Body intro set: Titanium White (W), Benzimidazolone Yellow Medium (Y), Naphthol Red Light (R), Ultramarine Blue (B), Permanent Green Light (G) and Carbon Black (K).
+
+- **Reading a recipe.** `W 100 + Y 50 + R 8 + K 4` means 100 parts white, 50 yellow, 8 red and 4 black, by volume. The tube there is most of always has 100. Start with that tube and add the others in the order given.
+- **Small amounts.** An amount under 1 is a trace: the tip of a toothpick in a pea of paint. For a steadier hand, thin the strong tube first, for example 1 part black in 9 parts white, and add ten times as much of that.
+- **Expect to adjust.** The colours come from a model of how these paints mix, and a hand-measured part is rarely exact. Mix a little, compare it with the swatch and correct it before mixing the full amount. Red and black are strong: a little too much moves the colour a lot.
+- **Which recipe.** Usually several mixes give nearly the same colour. The program takes the one that should land closest in practice: close to the wanted colour, forgiving when an amount is 25% off, and with few tubes. A recipe never has more than four tubes.
+- **What changes in the result.** The paints move to the nearest mixable colour, usually by less than you can see (about 1 delta E on the test photos). A colour outside the reach of the tubes moves further; the six tubes have no violet or magenta, so lavender and pink come out duller. Two paints that end up closer than `--min_palette_delta_e` are merged into one.
+- **Colours on screen.** The sheet shows colours relative to the tubes: the white tube is white and the black tube is black.
+- Runs with a paint set carry `ps<set>` at the end of their name. Without `--paint_set` the results are the same as before.
+
+**Where the numbers come from.** `paint_sets/golden-intro-6.json` holds an absorption and a scattering value per tube in 12 bands of the spectrum. A mix is predicted with the Kubelka-Munk model: both values add up by volume, and their ratio gives the reflectance. The values were fitted with `tools/fit_paint_set.py` to 75 two-tube mixes at volume ratios from 99:1 to 1:99, read from the Mix Preview on Golden's product pages (`tools/paint_data/golden_intro_6_mixes.json`). The fit reproduces those mixes with a mean error of 0.5 delta E 2000 (2.2 at most), and mixes left out of the fit with 0.8 (3.1 at most). Three four-tube recipes entered in Golden's online mixer came out 1.3 to 1.5 delta E from the prediction.
+
+To add another set, write its mixes to a file like `tools/paint_data/golden_intro_6_mixes.json` and run:
+
+```bash
+python tools/fit_paint_set.py tools/paint_data/<set>_mixes.json <set-id>
+```
+
 ### Output files (per run)
 
 | File | When | Contents |
@@ -164,7 +197,8 @@ python -m paint_by_numbers --input images/cats.png --paper a4 --colors 40 --satu
 | `labeled_<params>.png` | `--save` | Colour fill, outlines and numbers. |
 | `labeled_outline_<params>.png` | `--save` | White background, outlines and numbers. The printable sheet. |
 | `pbn_outline_<params>.svg`, `pbn_color_<params>.svg` | `--save` | Same two sheets as vector graphics. Print at any size. |
-| `palette_<params>.png`, `palette_<params>.csv` | `--save` | Colour sheet with label, RGB, hex and coverage per paint. |
+| `palette_<params>.png`, `palette_<params>.csv` | `--save` | Colour sheet with label, RGB, hex and coverage per paint. With `--paint_set` also the mixing recipe. |
+| `recipes_<params>.json` | with `--paint_set` | Per paint: the recipe, its colour, the colour that was wanted, the distance between the two and how far the mix moves when one amount is 25% off. |
 
 ### Reading the fidelity score
 

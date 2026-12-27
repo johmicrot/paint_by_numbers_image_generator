@@ -2,7 +2,8 @@
 
   0. Optional saturation, contrast and brightness boost of the photo
   1. Edge-preserving (mean-shift) smoothing
-  2. Palette fit (KMeans in CIELAB) and per-pixel quantisation
+  2. Palette fit (KMeans in CIELAB) and per-pixel quantisation; with a paint
+     set, every palette colour becomes a mix of its tubes, with a recipe
   3. Graph-cut relabelling (Potts model): colour error vs. boundary length
   4. Region cleanup: boundary smoothing, minimum width, small-region absorption
   5. With --save: colour sheet, labeled rasters and SVGs
@@ -24,6 +25,7 @@ from paint_by_numbers.fidelity import delta_e_map, fidelity_stats, render_heatma
 from paint_by_numbers.focus import focus_tag
 from paint_by_numbers.graphcut import potts_labels
 from paint_by_numbers.labeling import analyze_regions, paint_labels, place_numbers, render_labeled_rasters
+from paint_by_numbers.mixing import get_paint_set, load_recipes, mix_palette, save_recipes
 from paint_by_numbers.palette import create_color_palette
 from paint_by_numbers.regions import (
     absorb_small_regions,
@@ -72,6 +74,7 @@ def run_single_config(
     label_scale_factor: float = 2.0,
     small_number_mm: float = 1.3,
     label_style: str = "letters",
+    paint_set: str = None,
     border_color=None,
     seed: int = 0,
     run_index: int = 0,
@@ -93,6 +96,10 @@ def run_single_config(
     *focus_weight* times in the palette fit, and regions inside it may be as
     small as *focus_min_size_mm* / *focus_min_width_mm* (never larger than the
     limits for the rest of the image). Without a mask the run is unchanged.
+
+    *paint_set* (optional id of a set in paint_sets/) limits the palette to
+    colours its tubes can mix: every palette colour is replaced by the closest
+    mix, and the colour sheet gets the recipe. Without it the run is unchanged.
 
     *stage_cache* (optional dict shared across grid-search runs) memoises the
     smoothed image, the palette, the raw quantisation and the graph-cut labels,
@@ -142,6 +149,8 @@ def run_single_config(
         focus_min_area_px = max(1, int(round((focus_min_size_mm * px_per_mm) ** 2)))
         if finer:
             fine_focus = focus
+    if paint_set:
+        param_str += f"_ps{paint_set.replace('-', '')}"
     run_dir = os.path.join(outdir, "runs", param_str)
     os.makedirs(run_dir, exist_ok=True)
 
@@ -160,7 +169,9 @@ def run_single_config(
     palette_path = os.path.join(run_dir, f"palette_{param_str}.npy")
     stats_path = os.path.join(run_dir, f"stats_{param_str}.json")
     heatmap_path = os.path.join(run_dir, f"fidelity_{param_str}.png")
-    cache_files = [quantized_path, index_path, palette_path]
+    recipes_path = os.path.join(run_dir, f"recipes_{param_str}.json")
+    cache_files = [quantized_path, index_path, palette_path] + ([recipes_path] if paint_set else [])
+    recipes = mix_merged = None
 
     t_run = time.time()
     cache = stage_cache if stage_cache is not None else {}
@@ -183,12 +194,15 @@ def run_single_config(
         centers_rgb = np.load(palette_path)
         centers_lab = rgb_uint8_to_lab(centers_rgb)
         palette_info = {}
+        if paint_set:
+            recipes, mix_merged = load_recipes(recipes_path)
         quantized = centers_rgb[idx]
     else:
         key_smooth = ("smoothed", key_adjust, float(smooth), int(spatial_radius), int(work_width))
         key_palette = ("palette", key_smooth, int(color_count), bool(skin_boost), float(min_palette_delta_e), int(seed),
                        focus_id, float(focus_weight) if focus_id else None)
-        key_quant = ("quantized", key_palette)
+        key_colors = ("mixed", key_palette, paint_set) if paint_set else key_palette
+        key_quant = ("quantized", key_colors)
         key_gc = ("graphcut", key_quant, float(gc_lambda), int(gc_cycles), int(work_width))
 
         t0 = time.time()
@@ -210,6 +224,16 @@ def run_single_config(
                                   min_delta_e=min_palette_delta_e, seed=seed)
             cache[key_palette] = palette
         centers_lab, centers_rgb, palette_info = palette
+        if paint_set:
+            mixed = cache.get(key_colors)
+            if mixed is None:
+                t_mix = time.time()
+                mixed = mix_palette(get_paint_set(paint_set), centers_lab, min_palette_delta_e)
+                cache[key_colors] = mixed
+                logger.info("Mixing recipes done (%.2fs): %d paints from %d palette colours",
+                            time.time() - t_mix, len(mixed[0]), len(centers_lab))
+            centers_rgb, recipes, mix_merged = mixed
+            centers_lab = rgb_uint8_to_lab(centers_rgb)
         idx = cache.get(key_quant)
         if idx is None:
             idx = quantize(smoothed, centers_lab)
@@ -269,6 +293,8 @@ def run_single_config(
         _save_png(quantized_path, quantized)
         _save_png(index_path, idx.astype(np.uint8))
         np.save(palette_path, centers_rgb)
+        if paint_set:
+            save_recipes(recipes_path, get_paint_set(paint_set), recipes, mix_merged)
 
     n_colors = len(centers_rgb)
     comp, comp_color, areas = label_regions(idx)
@@ -293,6 +319,14 @@ def run_single_config(
         "region_min_mm": round(float(np.sqrt(areas.min())) / px_per_mm, 2),
         "region_median_mm": round(float(np.sqrt(np.median(areas))) / px_per_mm, 2),
     }
+    if paint_set:
+        mix_error = [r["delta_e"] for r in recipes]
+        stats["paint_set"] = paint_set
+        stats["mix_delta_e_mean"] = round(float(np.mean(mix_error)), 2)
+        stats["mix_delta_e_max"] = round(float(np.max(mix_error)), 2)
+        stats["mix_merged"] = int(mix_merged)
+        logger.info("Paint set %s: mixes are delta E %.1f from the wanted colours on average, %.1f at most; "
+                    "%d paint(s) merged", paint_set, stats["mix_delta_e_mean"], stats["mix_delta_e_max"], mix_merged)
     t0 = time.time()
     de = delta_e_map(image, centers_lab, idx)
     stats.update(fidelity_stats(de))
@@ -325,7 +359,8 @@ def run_single_config(
     t0 = time.time()
     percentages = np.bincount(idx.ravel(), minlength=n_colors) / idx.size * 100.0
     paints = paint_labels(n_colors, label_style)
-    create_color_palette(centers_rgb, percentages, run_dir, param_str, paints)
+    tubes = get_paint_set(paint_set) if paint_set else None
+    create_color_palette(centers_rgb, percentages, run_dir, param_str, paints, recipes=recipes, paint_set=tubes)
 
     geoms = analyze_regions(comp, n_regions)
     labels = [paints[c] for c in comp_color]

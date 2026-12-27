@@ -29,3 +29,6 @@ paint-by-numbers = "paint_by_numbers.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["paint_by_numbers*"]
+
+[tool.setuptools.package-data]
+paint_by_numbers = ["paint_sets/*.json"]

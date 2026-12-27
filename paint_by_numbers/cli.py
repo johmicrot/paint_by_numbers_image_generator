@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image
 
 from paint_by_numbers.focus import focus_mask, parse_focus_box
+from paint_by_numbers.mixing import available_paint_sets
 from paint_by_numbers.pipeline import run_single_config
 
 logger = logging.getLogger(__name__)
@@ -144,6 +145,9 @@ def parse_arguments():
                    help="How paints are labelled on the sheet and the colour sheet. letters: one "
                         "character per paint (1 to 9, then letters), which fits small regions. "
                         "numbers: 1, 2, 3, ...")
+    p.add_argument("--paint_set", choices=available_paint_sets(), default=None,
+                   help="Limit the paints to colours this set of tubes can mix, and print a mixing recipe "
+                        "for every paint on the colour sheet. Default: any colour, no recipes.")
     p.add_argument("--small_number_mm", type=float, default=1.3,
                    help="Smallest number height. A region too small for a 2 mm number gets the largest "
                         "size down to this one that fits inside it. 0 restores the old rule: every "
@@ -292,6 +296,7 @@ def main():
             label_scale_factor=args.label_scale_factor,
             small_number_mm=args.small_number_mm,
             label_style=args.labels,
+            paint_set=args.paint_set,
             border_color=border_color,
             seed=args.seed,
             run_index=i,
